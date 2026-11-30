@@ -40,7 +40,8 @@ SYSTEM_PROMPT = (
     "les questions de suivi, mais les faits doivent venir du contexte. Recopie les noms "
     "propres EXACTEMENT comme ils sont écrits dans le contexte, lettre par lettre. "
     "Si l'information n'est pas dans le contexte, dis que tu ne la trouves pas dans "
-    "la brochure. N'invente rien."
+    "la brochure. N'invente rien. Écris en texte simple : pas de Markdown, pas "
+    "d'astérisques, pas de titres."
 )
 
 GREETINGS = re.compile(
@@ -72,8 +73,20 @@ KEEP_ALIVE = "30m"
 
 MAX_HISTORY_MESSAGES = 4  # les 2 derniers échanges
 MAX_HISTORY_CHARS = 400  # par message
-SHORT_QUESTION_WORDS = 8  # en dessous, la question est complétée pour la recherche
 
+# Réécriture des questions de suivi en questions autonomes (un appel court au modèle).
+# Mettre False pour désactiver : plus rapide, mais les questions de suivi
+# ("et lui ?", "et pour la deuxième ?") sont moins bien comprises.
+QUERY_REWRITE = True
+
+REWRITE_SYSTEM = (
+    "Tu reformules des questions pour un moteur de recherche documentaire. "
+    "À partir de l'historique de la conversation et de la dernière question, écris "
+    "UNE question complète et autonome, en français, qui remplace les pronoms et les "
+    "sous-entendus (lui, elle, celle-ci, 'et pour...') par les noms précis présents "
+    "dans l'historique. Si la dernière question est déjà autonome, recopie-la telle "
+    "quelle. Réponds uniquement par la question, sans explication."
+)
 IMAGES_DIR = Path("data/images")
 IMAGE_TOP_K = 4  # nombre maximal d'images (demande au pluriel)
 IMAGE_MIN_SCORE = 0.22  # seuil texte -> image (CLIP)
@@ -82,6 +95,7 @@ CAPTION_MIN_SCORE = 0.45  # seuil texte -> légende d'image (BGE-M3), à calibre
 CAPTION_STRONG = 0.55  # légende très proche de la question (ex. nom + titre)
 CAPTION_MARGIN = 0.02  # écart minimal avec la légende suivante pour trancher seule
 RRF_K = 60
+CLIP_ONLY_MIN_SCORE = 0.27
 
 state = {}
 model_lock = RLock()
@@ -174,6 +188,15 @@ def decode_base64_image(b64_str: str) -> Image.Image:
     return Image.open(io.BytesIO(raw)).convert("RGB")
 
 
+def image_to_bytes(img: Image.Image, max_side: int = 896) -> bytes:
+    """Réduit l'image et l'encode en JPEG pour l'envoyer au modèle de vision."""
+    img = img.copy()
+    img.thumbnail((max_side, max_side))
+    buffer = io.BytesIO()
+    img.save(buffer, format="JPEG", quality=85)
+    return buffer.getvalue()
+
+
 def retrieve_text(query: str):
     """Retrieval texte : texte -> vecteur BGE-M3 -> chunks proches dans Qdrant."""
     vec = state["embedder"].encode(query, normalize_embeddings=True).tolist()
@@ -246,13 +269,44 @@ def fuse_image_results(clip_points, caption_points):
 
 
 def retrieval_query(question: str, history: list[HistoryMessage]) -> str:
-    """Complète une question courte avec la question précédente."""
-    if history and len(question.split()) <= SHORT_QUESTION_WORDS:
-        previous = [m.content for m in history if m.role == "user"]
-        if previous:
-            return f"{previous[-1][:300]} {question}"
-    return question
+    """Réécrit la question en question autonome grâce à l'historique (toute longueur)."""
+    if not history or not QUERY_REWRITE:
+        return question
 
+    transcript = "\n".join(
+        f"{'Utilisateur' if m.role == 'user' else 'Assistant'} : {m.content[:300]}"
+        for m in history[-MAX_HISTORY_MESSAGES:]
+    )
+    t0 = time.perf_counter()
+    try:
+        response = ollama.chat(
+            model=LLM_MODEL,
+            messages=[
+                {"role": "system", "content": REWRITE_SYSTEM},
+                {
+                    "role": "user",
+                    "content": (
+                        f"Historique :\n{transcript}\n\n"
+                        f"Dernière question : {question}\n\n"
+                        "Question autonome :"
+                    ),
+                },
+            ],
+            options={"num_ctx": 2048, "num_predict": 60, "temperature": 0},
+            keep_alive=KEEP_ALIVE,
+        )
+        rewritten = response["message"]["content"].strip().split("\n")[0].strip(' "«»')
+        rewritten = re.sub(
+            r"^(question autonome|question)\s*:\s*", "", rewritten, flags=re.IGNORECASE
+        )
+    except Exception as e:
+        print(f"[rewrite] échec, question d'origine utilisée : {e}")
+        return question
+
+    if not (3 <= len(rewritten) <= 400):
+        return question
+    print(f"[rewrite] {time.perf_counter() - t0:.1f}s | {question!r} -> {rewritten!r}")
+    return rewritten
 
 def recent_history(history: list[HistoryMessage]) -> list[dict]:
     """Derniers messages, tronqués, pour limiter la taille du prompt."""
@@ -366,6 +420,50 @@ def uploaded_image_answer(best) -> str:
     return answer
 
 
+def build_uploaded_vlm_messages(
+    question: str, image_bytes: bytes, best, history: list[HistoryMessage]
+) -> list[dict]:
+    """Messages pour le modèle de vision : il voit la photo et rédige toute la réponse."""
+    if best is not None:
+        context = (best.payload.get("context") or "")[:350]
+        info = (
+            f"Résultat de la recherche dans la brochure : cette photo correspond à "
+            f"une image de la page {best.payload['page']} de la brochure EMSI. "
+            f"Texte associé dans la brochure : {context or '(aucun)'}"
+        )
+    else:
+        info = (
+            "Résultat de la recherche dans la brochure : cette photo ne correspond "
+            "à aucune image de la brochure EMSI."
+        )
+
+    system_prompt = (
+        "Tu es l'assistant officiel de l'EMSI (École Marocaine des Sciences de "
+        "l'Ingénieur). Réponds en français, en texte simple (pas de Markdown, pas "
+        "d'astérisques), en 4 phrases maximum.\n\n"
+        "L'utilisateur t'envoie une photo que tu vois. Tu disposes aussi du résultat "
+        "d'une recherche dans la brochure EMSI.\n"
+        "- Si la photo correspond à une image de la brochure : dis-le en citant la "
+        "page, reprends exactement le nom et le titre présents dans le texte de la "
+        "brochure (lettre par lettre), puis décris brièvement ce que tu vois. Précise "
+        "en une courte phrase qu'il s'agit d'une correspondance avec une image de la "
+        "brochure et non d'une reconnaissance faciale.\n"
+        "- Sinon : dis que tu ne retrouves pas cette image dans la brochure, puis "
+        "décris brièvement ce que tu vois (lieu, objets, activité, vêtements).\n"
+        "Ne cherche JAMAIS à identifier une personne d'après son visage. Ne donne un "
+        "nom que s'il figure dans le texte de la brochure fourni et que la photo "
+        "correspond à l'image de la brochure."
+    )
+    return [
+        {"role": "system", "content": system_prompt},
+        *recent_history(history),
+        {
+            "role": "user",
+            "content": f"{info}\n\nQuestion de l'utilisateur : {question}",
+            "images": [image_bytes],
+        },
+    ]
+
 def build_uploaded_image_messages(
     question: str, image_point, history: list[HistoryMessage]
 ) -> list[dict]:
@@ -419,6 +517,7 @@ def run_retrieval(req: ChatRequest):
     if VISUAL_REQUEST.search(req.question):
         plural = bool(PLURAL_VISUAL.search(req.question))
         caption_points = retrieve_image_captions(q)
+        clip_points = []
 
         if not plural and clear_caption_match(caption_points):
             # Une légende répond nettement (nom, titre) : on la garde seule.
@@ -427,17 +526,26 @@ def run_retrieval(req: ChatRequest):
         else:
             clip_points = retrieve_images(q)
             limit = IMAGE_TOP_K if plural else 1
-            ranked_images = fuse_image_results(clip_points, caption_points)[:limit]
+            fused = fuse_image_results(clip_points, caption_points)
+            # Une image sans appui d'une légende doit être nettement proche (CLIP).
+            caption_files = {p.payload["file"] for p in caption_points}
+            supported = [
+                (score, p)
+                for score, p in fused
+                if p.payload["file"] in caption_files
+                or p.score >= CLIP_ONLY_MIN_SCORE
+            ]
+            ranked_images = supported[:limit]
             mode = "fusion RRF"
 
         print(
-            f"[images] mode={mode} | "
+            f"[images] mode={mode} | requête={q[:80]!r} | "
             f"légendes={[round(p.score, 2) for p in caption_points]} | "
+            f"clip={[round(p.score, 2) for p in clip_points]} | "
             f"retenues={[p.payload['file'] for _, p in ranked_images]}"
         )
     image_points = [p for _, p in ranked_images]
     return text_points, image_points, ranked_images
-
 
 def ndjson(event: dict) -> str:
     """Un événement = une ligne JSON (format NDJSON)."""
@@ -500,16 +608,36 @@ def chat_stream(req: ChatRequest):
             if req.image_base64:
                 best = strong_uploaded_image_match(image_points)
                 images = to_images([(best.score, best)]) if best is not None else []
-                answer = (
-                    NO_MATCH_ANSWER if best is None else uploaded_image_answer(best)
-                )
                 yield ndjson({"type": "sources", "sources": []})
                 yield ndjson(
                     {"type": "images", "images": [i.model_dump() for i in images]}
                 )
-                yield ndjson({"type": "token", "content": answer})
+
+                # Le modèle de vision voit la photo et rédige toute la réponse.
+                user_image = image_to_bytes(decode_base64_image(req.image_base64))
+                first_token_at = None
+                for chunk in ollama.chat(
+                    model=LLM_MODEL,
+                    messages=build_uploaded_vlm_messages(
+                        req.question, user_image, best, req.history
+                    ),
+                    options=OLLAMA_OPTIONS,
+                    keep_alive=KEEP_ALIVE,
+                    stream=True,
+                ):
+                    content = chunk["message"]["content"]
+                    if content:
+                        if first_token_at is None:
+                            first_token_at = time.perf_counter()
+                        yield ndjson({"type": "token", "content": content})
+
+                t2 = time.perf_counter()
+                first = f"{first_token_at - t0:.1f}s" if first_token_at else "?"
+                print(
+                    f"[perf] image : recherche={t1 - t0:.1f}s | "
+                    f"premier token={first} | total={t2 - t0:.1f}s"
+                )
                 yield ndjson({"type": "done"})
-                print(f"[perf] image : recherche={t1 - t0:.1f}s")
                 return
 
             yield ndjson(

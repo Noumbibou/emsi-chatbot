@@ -16,7 +16,7 @@ def _require(name: str) -> str:
 
 QDRANT_URL = _require("QDRANT_URL")
 COLLECTION = os.getenv("QDRANT_COLLECTION", "emsi_text")
-LLM_MODEL = os.getenv("LLM_MODEL", "qwen2.5:3b")
+LLM_MODEL = os.getenv("LLM_MODEL", "gemma3:4b")
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "BAAI/bge-m3")
 TOP_K = int(os.getenv("TOP_K", "5"))
 
