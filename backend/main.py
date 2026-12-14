@@ -49,6 +49,9 @@ SYSTEM_PROMPT = (
     "contexte fourni. Tu peux utiliser l'historique de la conversation pour comprendre "
     "les questions de suivi, mais les faits doivent venir du contexte. Recopie les noms "
     "propres EXACTEMENT comme ils sont écrits dans le contexte, lettre par lettre. "
+    "Ne déduis jamais qui désignent « lui », « elle » ou un autre pronom à partir des "
+    "seuls extraits documentaires ; si l'historique ne permet pas de le savoir, demande "
+    "une précision. "
     "Si l'information n'est pas dans le contexte, dis que tu ne la trouves pas dans "
     "la brochure. N'invente rien. Écris en texte simple : pas de Markdown, pas "
     "d'astérisques, pas de titres."
@@ -59,6 +62,16 @@ GREETINGS = re.compile(
 )
 GREETING_ANSWER = (
     "Bonjour ! Posez-moi une question sur l'EMSI : filières, admission, campus…"
+)
+UNRESOLVED_REFERENCE = re.compile(
+    r"^\s*(?:(?:et\s+)?(?:lui|elle)(?:\s*,?\s*(?:c['’]est\s+qui|"
+    r"(?:il|elle)\s+est\s+qui))?|c['’]est\s+qui\s*,?\s*(?:lui|elle)|"
+    r"qui\s+est-(?:il|elle))\s*[?!.,\s]*$",
+    re.IGNORECASE,
+)
+UNRESOLVED_REFERENCE_ANSWER = (
+    "Je n’ai pas assez de contexte pour savoir de qui vous parlez. "
+    "Pouvez-vous préciser la personne ?"
 )
 
 # Les images ne sont recherchées que si la question les demande.
@@ -644,6 +657,14 @@ def chat(req: ChatRequest):
     """Version sans streaming : la réponse arrive d'un bloc."""
     if not req.image_base64 and GREETINGS.match(req.question):
         return ChatResponse(answer=GREETING_ANSWER, sources=[], images=[])
+    if (
+        not req.image_base64
+        and not req.history
+        and UNRESOLVED_REFERENCE.match(req.question)
+    ):
+        return ChatResponse(
+            answer=UNRESOLVED_REFERENCE_ANSWER, sources=[], images=[]
+        )
 
     text_points, image_points, ranked_images = run_retrieval(req)
 
@@ -684,6 +705,16 @@ def chat_stream(req: ChatRequest):
     def generate():
         if not req.image_base64 and GREETINGS.match(req.question):
             yield ndjson({"type": "token", "content": GREETING_ANSWER})
+            yield ndjson({"type": "done"})
+            return
+        if (
+            not req.image_base64
+            and not req.history
+            and UNRESOLVED_REFERENCE.match(req.question)
+        ):
+            yield ndjson(
+                {"type": "token", "content": UNRESOLVED_REFERENCE_ANSWER}
+            )
             yield ndjson({"type": "done"})
             return
         try:
