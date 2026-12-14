@@ -26,3 +26,46 @@ TEXT_IMAGE_MODEL = os.getenv(
     "TEXT_IMAGE_MODEL", "sentence-transformers/clip-ViT-B-32-multilingual-v1"
 )
 IMAGE_CAPTION_COLLECTION = os.getenv("IMAGE_CAPTION_COLLECTION", "emsi_image_captions")
+
+# Origines autorisées pour le navigateur (Flutter/web et outils de dev).
+# "" => "*" en développement ; en production, lister les origines séparées par des virgules.
+CORS_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("CORS_ORIGINS", "*").split(",")
+    if origin.strip()
+] or ["*"]
+
+# Timeout du client Qdrant (évite de bloquer indéfiniment si la VM WSL est éteinte).
+QDRANT_TIMEOUT = float(os.getenv("QDRANT_TIMEOUT", "30"))
+
+# Expansion métier des requêtes (vocabulaire utilisateur -> vocabulaire de la brochure).
+SYNONYMS_FILE = os.getenv("SYNONYMS_FILE", "synonyms.json")
+
+# --- LLM cloud (remplace Ollama) ---
+# Clé obligatoire : jamais dans Flutter, jamais versionnée.
+XAI_API_KEY = os.getenv("XAI_API_KEY", "")
+
+# Fournisseur : "groq" ou "xai".
+# Détection automatique : une clé commençant par "gsk_" est une clé Groq.
+_LLM_PROVIDER_ENV = os.getenv("LLM_PROVIDER", "").lower()
+if _LLM_PROVIDER_ENV in ("groq", "xai"):
+    LLM_PROVIDER = _LLM_PROVIDER_ENV
+elif XAI_API_KEY.startswith("gsk_"):
+    LLM_PROVIDER = "groq"
+else:
+    LLM_PROVIDER = "xai"
+
+# Base URL et modèles par défaut selon le fournisseur (surchargeables dans .env).
+if LLM_PROVIDER == "groq":
+    GROK_BASE_URL = os.getenv("GROK_BASE_URL", "https://api.groq.com/openai/v1")
+    GROK_MODEL = os.getenv("GROK_MODEL", "openai/gpt-oss-120b")
+    GROK_VISION_MODEL = os.getenv("GROK_VISION_MODEL", "qwen/qwen3.8-27b")
+else:
+    GROK_BASE_URL = os.getenv("GROK_BASE_URL", "https://api.x.ai/v1")
+    GROK_MODEL = os.getenv("GROK_MODEL", "grok-4-fast")
+    GROK_VISION_MODEL = os.getenv("GROK_VISION_MODEL", "grok-2-vision")
+
+GROK_TEMPERATURE = float(os.getenv("GROK_TEMPERATURE", "0.2"))
+GROK_MAX_TOKENS = int(os.getenv("GROK_MAX_TOKENS", "2000"))
+# Désactiver la réécriture de requête si on veut gagner un appel LLM par question.
+GROK_REWRITE = os.getenv("GROK_REWRITE", "true").lower() == "true"

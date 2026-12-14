@@ -1,0 +1,55 @@
+{
+  "source": "Brochure-EMSI.pdf (40 pages)",
+  "description": "Jeu de test minimal de retrieval. Les pages et mots-clés sont extraits de la brochure. À enrichir plus tard si besoin.",
+  "questions": [
+    {
+      "id": "q1",
+      "question": "Quelles sont les filières d'ingénieur proposées par l'EMSI ?",
+      "expected_pages": [9],
+      "expected_keywords": [
+        "Génie Civil",
+        "Génie Financier",
+        "Ingénierie Informatique & Réseaux",
+        "Automatismes & Informatique Industrielle",
+        "Génie Industriel",
+        "Génie Électrique & Systèmes Intelligents"
+      ]
+    },
+    {
+      "id": "q2",
+      "question": "Quelles sont les spécialisations de la filière Ingénierie Informatique et Réseaux ?",
+      "expected_pages": [10],
+      "expected_keywords": [
+        "IA & Data Science",
+        "Cybersécurité & Réseaux",
+        "Développement Digital & SI"
+      ]
+    },
+    {
+      "id": "q3",
+      "question": "Combien l'EMSI a-t-elle de campus au Maroc ?",
+      "expected_pages": [2, 4, 39],
+      "expected_keywords": ["19 campus"]
+    },
+    {
+      "id": "q4",
+      "question": "Quels laboratoires de travaux pratiques sont mentionnés dans la brochure ?",
+      "expected_pages": [22],
+      "expected_keywords": [
+        "Laboratoire informatique",
+        "Laboratoire d'automatismes industriels",
+        "Laboratoire matériaux de construction"
+      ]
+    },
+    {
+      "id": "q5",
+      "question": "Quels sont les partenaires académiques internationaux de l'EMSI ?",
+      "expected_pages": [35],
+      "expected_keywords": [
+        "ENSTA Bretagne",
+        "CentraleSupélec",
+        "Université de Lorraine"
+      ]
+    }
+  ]
+}

@@ -10,8 +10,11 @@ from pathlib import Path
 from threading import RLock
 from typing import Literal
 
-import ollama
 from fastapi import FastAPI, Request
+
+from llm import chat_once as llm_chat_once
+from llm import chat_stream as llm_chat_stream
+from llm import vision_once as llm_vision_once
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -22,16 +25,23 @@ from qdrant_client import QdrantClient
 from sentence_transformers import SentenceTransformer
 
 from config import (
+    CORS_ORIGINS,
     COLLECTION,
     EMBEDDING_MODEL,
+    GROK_MAX_TOKENS,
+    GROK_MODEL,
+    GROK_REWRITE,
+    GROK_TEMPERATURE,
+    GROK_VISION_MODEL,
     IMAGE_COLLECTION,
     IMAGE_CAPTION_COLLECTION,
     IMAGE_MODEL,
-    LLM_MODEL,
+    QDRANT_TIMEOUT,
     QDRANT_URL,
     TEXT_IMAGE_MODEL,
     TOP_K,
 )
+from synonyms import expand_query
 
 SYSTEM_PROMPT = (
     "Tu es l'assistant officiel de l'EMSI (École Marocaine des Sciences de l'Ingénieur). "
@@ -68,16 +78,12 @@ NO_MATCH_ANSWER = (
     "visages : je compare seulement avec les images de la brochure."
 )
 
-OLLAMA_OPTIONS = {"num_ctx": 3072, "num_predict": 250, "temperature": 0.2}
-KEEP_ALIVE = "30m"
-
 MAX_HISTORY_MESSAGES = 4  # les 2 derniers échanges
 MAX_HISTORY_CHARS = 400  # par message
 
 # Réécriture des questions de suivi en questions autonomes (un appel court au modèle).
-# Mettre False pour désactiver : plus rapide, mais les questions de suivi
-# ("et lui ?", "et pour la deuxième ?") sont moins bien comprises.
-QUERY_REWRITE = True
+# Mettre GROK_REWRITE=false dans .env pour désactiver : plus rapide, mais les
+# questions de suivi ("et lui ?", "et pour la deuxième ?") sont moins bien comprises.
 
 REWRITE_SYSTEM = (
     "Tu reformules des questions pour un moteur de recherche documentaire. "
@@ -119,7 +125,7 @@ def get_model(key: str, name: str) -> SentenceTransformer:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     state["embedder"] = SentenceTransformer(EMBEDDING_MODEL)
-    state["qdrant"] = QdrantClient(url=QDRANT_URL)
+    state["qdrant"] = QdrantClient(url=QDRANT_URL, timeout=QDRANT_TIMEOUT)
     yield
     state.clear()
 
@@ -128,7 +134,7 @@ app = FastAPI(title="EMSI ChatBot API", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # développement uniquement
+    allow_origins=CORS_ORIGINS,  # piloté par CORS_ORIGINS (.env)
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -195,6 +201,12 @@ def image_to_bytes(img: Image.Image, max_side: int = 896) -> bytes:
     buffer = io.BytesIO()
     img.save(buffer, format="JPEG", quality=85)
     return buffer.getvalue()
+
+
+def image_to_data_uri(img: Image.Image, max_side: int = 896) -> str:
+    """Data URI JPEG d'une image PIL, prête pour l'API vision (xAI / OpenAI)."""
+    raw = image_to_bytes(img, max_side)
+    return "data:image/jpeg;base64," + base64.b64encode(raw).decode("ascii")
 
 
 def retrieve_text(query: str):
@@ -270,7 +282,7 @@ def fuse_image_results(clip_points, caption_points):
 
 def retrieval_query(question: str, history: list[HistoryMessage]) -> str:
     """Réécrit la question en question autonome grâce à l'historique (toute longueur)."""
-    if not history or not QUERY_REWRITE:
+    if not history or not GROK_REWRITE:
         return question
 
     transcript = "\n".join(
@@ -279,8 +291,7 @@ def retrieval_query(question: str, history: list[HistoryMessage]) -> str:
     )
     t0 = time.perf_counter()
     try:
-        response = ollama.chat(
-            model=LLM_MODEL,
+        rewritten = llm_chat_once(
             messages=[
                 {"role": "system", "content": REWRITE_SYSTEM},
                 {
@@ -292,10 +303,10 @@ def retrieval_query(question: str, history: list[HistoryMessage]) -> str:
                     ),
                 },
             ],
-            options={"num_ctx": 2048, "num_predict": 60, "temperature": 0},
-            keep_alive=KEEP_ALIVE,
+            max_tokens=60,
+            temperature=0,
         )
-        rewritten = response["message"]["content"].strip().split("\n")[0].strip(' "«»')
+        rewritten = rewritten.strip().split("\n")[0].strip(' "«»')
         rewritten = re.sub(
             r"^(question autonome|question)\s*:\s*", "", rewritten, flags=re.IGNORECASE
         )
@@ -420,10 +431,10 @@ def uploaded_image_answer(best) -> str:
     return answer
 
 
-def build_uploaded_vlm_messages(
-    question: str, image_bytes: bytes, best, history: list[HistoryMessage]
-) -> list[dict]:
-    """Messages pour le modèle de vision : il voit la photo et rédige toute la réponse."""
+def build_uploaded_vlm_text(
+    question: str, best, history: list[HistoryMessage]
+) -> str:
+    """Texte unique (instructions + contexte + question) pour la vision Grok."""
     if best is not None:
         context = (best.payload.get("context") or "")[:350]
         info = (
@@ -437,7 +448,11 @@ def build_uploaded_vlm_messages(
             "à aucune image de la brochure EMSI."
         )
 
-    system_prompt = (
+    hist = "\n".join(
+        f"{'Utilisateur' if m.role == 'user' else 'Assistant'} : {m.content[:300]}"
+        for m in history[-MAX_HISTORY_MESSAGES:]
+    )
+    return (
         "Tu es l'assistant officiel de l'EMSI (École Marocaine des Sciences de "
         "l'Ingénieur). Réponds en français, en texte simple (pas de Markdown, pas "
         "d'astérisques), en 4 phrases maximum.\n\n"
@@ -452,15 +467,61 @@ def build_uploaded_vlm_messages(
         "décris brièvement ce que tu vois (lieu, objets, activité, vêtements).\n"
         "Ne cherche JAMAIS à identifier une personne d'après son visage. Ne donne un "
         "nom que s'il figure dans le texte de la brochure fourni et que la photo "
-        "correspond à l'image de la brochure."
+        "correspond à l'image de la brochure.\n\n"
+        f"{hist}\n\n{info}\n\nQuestion de l'utilisateur : {question}"
+    )
+
+
+def build_uploaded_vlm_messages(
+    question: str, image_data_uri: str, best, history: list[HistoryMessage]
+) -> list[dict]:
+    """Messages multimodal (texte + image URL) pour le streaming vision Grok."""
+    if best is not None:
+        context = (best.payload.get("context") or "")[:350]
+        info = (
+            f"Résultat de la recherche dans la brochure : cette photo correspond à "
+            f"une image de la page {best.payload['page']} de la brochure EMSI. "
+            f"Texte associé dans la brochure : {context or '(aucun)'}"
+        )
+    else:
+        info = (
+            "Résultat de la recherche dans la brochure : cette photo ne correspond "
+            "à aucune image de la brochure EMSI."
+        )
+
+    hist = "\n".join(
+        f"{'Utilisateur' if m.role == 'user' else 'Assistant'} : {m.content[:300]}"
+        for m in history[-MAX_HISTORY_MESSAGES:]
     )
     return [
-        {"role": "system", "content": system_prompt},
+        {
+            "role": "system",
+            "content": (
+                "Tu es l'assistant officiel de l'EMSI (École Marocaine des Sciences de "
+                "l'Ingénieur). Réponds en français, en texte simple (pas de Markdown, "
+                "pas d'astérisques), en 4 phrases maximum.\n\n"
+                "L'utilisateur t'envoie une photo que tu vois. Tu disposes aussi du "
+                "résultat d'une recherche dans la brochure EMSI.\n"
+                "- Si la photo correspond à une image de la brochure : dis-le en citant "
+                "la page, reprends exactement le nom et le titre présents dans le texte "
+                "de la brochure (lettre par lettre), puis décris brièvement ce que tu "
+                "vois. Précise en une courte phrase qu'il s'agit d'une correspondance "
+                "avec une image de la brochure et non d'une reconnaissance faciale.\n"
+                "- Sinon : dis que tu ne retrouves pas cette image dans la brochure, "
+                "puis décris brièvement ce que tu vois (lieu, objets, activité, "
+                "vêtements).\n"
+                "Ne cherche JAMAIS à identifier une personne d'après son visage. Ne "
+                "donne un nom que s'il figure dans le texte de la brochure fourni et "
+                "que la photo correspond à l'image de la brochure."
+            ),
+        },
         *recent_history(history),
         {
             "role": "user",
-            "content": f"{info}\n\nQuestion de l'utilisateur : {question}",
-            "images": [image_bytes],
+            "content": [
+                {"type": "text", "text": f"{hist}\n\n{info}\n\nQuestion : {question}"},
+                {"type": "image_url", "image_url": {"url": image_data_uri}},
+            ],
         },
     ]
 
@@ -510,6 +571,7 @@ def run_retrieval(req: ChatRequest):
         return [], image_points, []
 
     q = retrieval_query(req.question, req.history)
+    q = expand_query(q)  # vocabulaire utilisateur -> vocabulaire de la brochure
     text_points = retrieve_text(q)
 
     ranked_images = []
@@ -557,6 +619,26 @@ def health():
     return {"status": "ok"}
 
 
+@app.get("/v1/models")
+def models():
+    """Compatibilite avec les clients OpenAI qui interrogent la liste des modeles."""
+    return {
+        "object": "list",
+        "data": [
+            {
+                "id": GROK_MODEL,
+                "object": "model",
+                "owned_by": "emsi-chatbot",
+            },
+            {
+                "id": GROK_VISION_MODEL,
+                "object": "model",
+                "owned_by": "emsi-chatbot",
+            },
+        ],
+    }
+
+
 @app.post("/chat", response_model=ChatResponse)
 def chat(req: ChatRequest):
     """Version sans streaming : la réponse arrive d'un bloc."""
@@ -569,20 +651,24 @@ def chat(req: ChatRequest):
         best = strong_uploaded_image_match(image_points)
         if best is None:
             return ChatResponse(answer=NO_MATCH_ANSWER, sources=[], images=[])
+        user_image = image_to_data_uri(decode_base64_image(req.image_base64))
+        answer = llm_vision_once(
+            image_data_uri=user_image,
+            text=build_uploaded_vlm_text(req.question, best),
+        )
         return ChatResponse(
-            answer=uploaded_image_answer(best),
+            answer=answer,
             sources=[],
             images=to_images([(best.score, best)]),
         )
 
-    response = ollama.chat(
-        model=LLM_MODEL,
+    response = llm_chat_once(
         messages=build_messages(req.question, text_points, image_points, req.history),
-        options=OLLAMA_OPTIONS,
-        keep_alive=KEEP_ALIVE,
+        temperature=GROK_TEMPERATURE,
+        max_tokens=GROK_MAX_TOKENS,
     )
     return ChatResponse(
-        answer=response["message"]["content"],
+        answer=response,
         sources=to_sources(text_points),
         images=to_images(ranked_images),
     )
@@ -614,22 +700,20 @@ def chat_stream(req: ChatRequest):
                 )
 
                 # Le modèle de vision voit la photo et rédige toute la réponse.
-                user_image = image_to_bytes(decode_base64_image(req.image_base64))
+                user_image = image_to_data_uri(decode_base64_image(req.image_base64))
                 first_token_at = None
-                for chunk in ollama.chat(
-                    model=LLM_MODEL,
+                for chunk in llm_chat_stream(
+                    model=GROK_VISION_MODEL,
                     messages=build_uploaded_vlm_messages(
                         req.question, user_image, best, req.history
                     ),
-                    options=OLLAMA_OPTIONS,
-                    keep_alive=KEEP_ALIVE,
-                    stream=True,
+                    temperature=GROK_TEMPERATURE,
+                    max_tokens=GROK_MAX_TOKENS,
                 ):
-                    content = chunk["message"]["content"]
-                    if content:
+                    if content := chunk:
                         if first_token_at is None:
                             first_token_at = time.perf_counter()
-                        yield ndjson({"type": "token", "content": content})
+                        yield ndjson({"type": "token", "content": chunk})
 
                 t2 = time.perf_counter()
                 first = f"{first_token_at - t0:.1f}s" if first_token_at else "?"
@@ -654,20 +738,17 @@ def chat_stream(req: ChatRequest):
             )
 
             first_token_at = None
-            for chunk in ollama.chat(
-                model=LLM_MODEL,
-                messages=build_messages(
+            for chunk in llm_chat_stream(
+                build_messages(
                     req.question, text_points, image_points, req.history
                 ),
-                options=OLLAMA_OPTIONS,
-                keep_alive=KEEP_ALIVE,
-                stream=True,
+                temperature=GROK_TEMPERATURE,
+                max_tokens=GROK_MAX_TOKENS,
             ):
-                content = chunk["message"]["content"]
-                if content:
+                if content := chunk:
                     if first_token_at is None:
                         first_token_at = time.perf_counter()
-                    yield ndjson({"type": "token", "content": content})
+                    yield ndjson({"type": "token", "content": chunk})
 
             t2 = time.perf_counter()
             first = f"{first_token_at - t0:.1f}s" if first_token_at else "?"
@@ -678,8 +759,9 @@ def chat_stream(req: ChatRequest):
             )
             yield ndjson({"type": "done"})
         except Exception as e:
-            print(f"[stream] erreur : {e}")
-            traceback.print_exc()
+            import traceback as _tb
+            print(f"[stream] erreur : {type(e).__name__}: {e}")
+            _tb.print_exc()
             yield ndjson({"type": "error", "message": "Erreur pendant la génération."})
 
     return StreamingResponse(

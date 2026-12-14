@@ -21,6 +21,10 @@ qdrant_storage/
 *.gguf
 *.safetensors
 
+# Rapports d'évaluation et snapshots locaux
+backend/eval/last_report.json
+backend/eval/snapshots/
+
 # Clés de signature Android
 *.jks
 *.keystore
