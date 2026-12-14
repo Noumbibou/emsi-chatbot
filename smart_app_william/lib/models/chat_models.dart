@@ -47,6 +47,7 @@ class ChatMessage {
   bool isError;
   List<Source> sources;
   List<ImageResult> images;
+  AgentStep? step;
   Uint8List? userImageBytes;
 
   ChatMessage({
@@ -55,14 +56,23 @@ class ChatMessage {
     this.isError = false,
     this.sources = const [],
     this.images = const [],
+    this.step,
     this.userImageBytes,
   });
+}
+
+class AgentStep {
+  final String tool;
+  final String status;
+
+  const AgentStep({required this.tool, required this.status});
 }
 
 class ChatChunk {
   final String? token;
   final List<Source>? sources;
   final List<ImageResult>? images;
+  final AgentStep? step;
 
-  const ChatChunk({this.token, this.sources, this.images});
+  const ChatChunk({this.token, this.sources, this.images, this.step});
 }

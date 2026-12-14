@@ -6,6 +6,7 @@ import 'package:image_picker/image_picker.dart';
 import '../config/api_config.dart';
 import '../models/chat_models.dart';
 import '../services/chat_api.dart';
+import '../services/chat_session_store.dart';
 
 class ChatPage extends StatefulWidget {
   const ChatPage({super.key});
@@ -29,6 +30,7 @@ class _ChatPageState extends State<ChatPage> {
   ];
   bool _loading = false;
   Uint8List? _selectedImageBytes;
+  Future<String>? _sessionIdFuture;
 
   @override
   void dispose() {
@@ -89,14 +91,20 @@ class _ChatPageState extends State<ChatPage> {
     _scrollToBottom();
 
     try {
+      final sessionId = await _getSessionId();
       await for (final chunk in _api.askStream(
         question,
         history: history,
         imageBytes: imageToSend,
+        sessionId: sessionId,
       )) {
         if (!mounted) return;
         setState(() {
-          if (chunk.token != null) reply.text += chunk.token!;
+          if (chunk.step != null) reply.step = chunk.step;
+          if (chunk.token != null) {
+            reply.text += chunk.token!;
+            reply.step = null;
+          }
           if (chunk.sources != null) reply.sources = chunk.sources!;
           if (chunk.images != null) reply.images = chunk.images!;
         });
@@ -105,9 +113,13 @@ class _ChatPageState extends State<ChatPage> {
       if (mounted && reply.text.trim().isEmpty) {
         setState(() => reply.text = 'Je n’ai pas pu générer de réponse.');
       }
+    } on ChatSessionException catch (e) {
+      _sessionIdFuture = null;
+      _showError(reply, e.message);
     } on ChatApiException catch (e) {
       _showError(reply, e.message);
     } catch (_) {
+      _sessionIdFuture = null;
       _showError(reply, 'Une erreur inattendue est survenue.');
     } finally {
       if (mounted) {
@@ -115,6 +127,37 @@ class _ChatPageState extends State<ChatPage> {
         _scrollToBottom();
       }
     }
+  }
+
+  Future<String> _getSessionId() {
+    return _sessionIdFuture ??=
+        const ChatSessionStore().getOrCreateForCurrentUser();
+  }
+
+  Future<void> _newConversation() async {
+    try {
+      final sessionId = await const ChatSessionStore()
+          .createNewForCurrentUser();
+      if (!mounted) return;
+      setState(() {
+        _sessionIdFuture = Future.value(sessionId);
+        _messages.removeRange(1, _messages.length);
+        _selectedImageBytes = null;
+      });
+    } on ChatSessionException catch (error) {
+      _showNewConversationError(error.message);
+    } catch (_) {
+      _showNewConversationError(
+        'Impossible de démarrer une nouvelle conversation.',
+      );
+    }
+  }
+
+  void _showNewConversationError(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text(message)));
   }
 
   void _showError(ChatMessage reply, String message) {
@@ -164,12 +207,7 @@ class _ChatPageState extends State<ChatPage> {
           IconButton(
             tooltip: 'Nouvelle conversation',
             icon: const Icon(Icons.refresh),
-            onPressed: _loading
-                ? null
-                : () => setState(() {
-                    _messages.removeRange(1, _messages.length);
-                    _selectedImageBytes = null;
-                  }),
+            onPressed: _loading ? null : _newConversation,
           ),
         ],
       ),
@@ -196,7 +234,12 @@ class _ChatPageState extends State<ChatPage> {
                       !m.isUser &&
                       m.text.isEmpty &&
                       m.images.isEmpty;
-                  if (waitingFirstToken) return const _TypingBubble();
+                  if (waitingFirstToken) {
+                    if (m.step != null) {
+                      return _AgentStepBubble(step: m.step!);
+                    }
+                    return const _TypingBubble();
+                  }
                   return _MessageBubble(message: m);
                 },
               ),
@@ -487,6 +530,76 @@ class _TypingBubble extends StatelessWidget {
                   Text('L’assistant réfléchit…'),
                 ],
               ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _AgentStepBubble extends StatelessWidget {
+  const _AgentStepBubble({required this.step});
+
+  final AgentStep step;
+
+  String get _label {
+    final action = switch (step.tool) {
+      'search_brochure' => 'Recherche dans la brochure',
+      'search_images_by_text' || 'search_images_by_caption' =>
+        'Recherche d’images',
+      'match_uploaded_image' => 'Analyse de l’image envoyée',
+      _ => 'Recherche en cours',
+    };
+    return step.status == 'completed'
+        ? '$action terminée, préparation de la réponse…'
+        : '$action…';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final completed = step.status == 'completed';
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Padding(
+            padding: EdgeInsets.only(right: 7, bottom: 3),
+            child: _BotAvatar(size: 28),
+          ),
+          Container(
+            margin: const EdgeInsets.symmetric(vertical: 5),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(18),
+              boxShadow: [
+                BoxShadow(
+                  color: const Color(0xFF15343D).withValues(alpha: 0.06),
+                  blurRadius: 12,
+                  offset: const Offset(0, 4),
+                ),
+              ],
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (completed)
+                  const Icon(
+                    Icons.check_circle_outline,
+                    size: 17,
+                    color: Color(0xFF008C79),
+                  )
+                else
+                  const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+                const SizedBox(width: 10),
+                Text(_label),
+              ],
             ),
           ),
         ],

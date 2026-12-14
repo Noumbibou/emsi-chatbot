@@ -3,7 +3,7 @@
 > **Document de pilotage unique** : analyse, décisions, phases et suivi du projet.
 > On avance **étape par étape** : à chaque phase, je te propose les modifications, tu valides, on coche les cases ici.
 >
-> Dernière mise à jour : **14 décembre 2026** — **Phase 1 en cours** (code prêt, évaluation à lancer depuis WSL).
+> Dernière mise à jour : **14 décembre 2026** — **Phase 5 en cours** (intégration Flutter ; validation réelle de la mémoire serveur encore attendue).
 
 ---
 
@@ -14,7 +14,8 @@
 ```
 lab_flutter/
 ├── backend/              API FastAPI : RAG texte + images + streaming NDJSON
-│   ├── main.py           Endpoints /health, /chat, /chat/stream (≈690 lignes)
+│   ├── main.py           Endpoints /health, /chat, /chat/stream
+│   ├── agent/            Agent LangGraph, outils, prompts et mémoire
 │   ├── config.py         Variables d'environnement
 │   ├── ingest_text.py    PDF → chunks → Qdrant (BGE-M3)
 │   ├── extract_images.py PDF → images + manifest.json
@@ -36,14 +37,14 @@ lab_flutter/
 | **RAG texte** | ✅ | `BAAI/bge-m3` local (1024 dims, COSINE) → collection Qdrant `emsi_text`. Chunks 800 caractères / overlap 150, `TOP_K=5`. |
 | **RAG images** | ✅ | 3 collections : `emsi_images` (CLIP ViT-B-32), `emsi_image_captions` (BGE-M3 sur le texte voisin). Fusion **RRF** (`k=60`), réécriture de requête, seuils calibrés. ≈120 images extraites de la brochure. |
 | **Recherche image → image** | ✅ | L'utilisateur envoie une photo : comparaison CLIP, réponse VLM avec garde-fou explicite (« correspondance avec la brochure, pas reconnaissance faciale »). |
-| **Streaming** | ✅ | `/chat/stream` en NDJSON : `sources`, `images`, `token`, `done`, `error`. Déjà consommé par Flutter. |
-| **Interface Flutter** | ✅ | Auth Supabase (e-mail/mot de passe), home, écran d'accueil vocal (TTS), chat avec streaming, sources, images et pièce jointe. |
+| **Streaming** | ✅ | `/chat/stream` en NDJSON : `step`, `sources`, `images`, `token`, `done`, `error`. Consommé par Flutter. |
+| **Interface Flutter** | ✅ | Auth Supabase, home, écran vocal (TTS), chat streaming, sources/images, pièce jointe et progression de l'agent. |
 | **Sécurité de base** | ✅ | Clés dans `.env`, déjà ignorées par Git (`.env`, `.env.*`, `!.env.example`). |
 
 ### 1.3 Limites et dette technique identifiées
 
 - **LLM local (Ollama)** : `gemma3:4b` / `qwen2.5:3b` → RAM, latence, qualité de rédaction limitée ; le même `LLM_MODEL` est utilisé comme modèle de vision, ce qui est discutable.
-- **Mémoire** : l'historique est envoyé par Flutter (6 derniers messages) et tronqué côté serveur à 4 messages / 400 caractères. **Aucune mémoire serveur**, donc pas de session partageable avec Telegram.
+- **Mémoire** : LangGraph conserve les tours par `session_id` en RAM (perdus au redémarrage du backend). Flutter conserve aussi l'historique client comme repli jusqu'à la validation réelle de la mémoire serveur.
 - **Prompting dispersé** : `SYSTEM_PROMPT`, `REWRITE_SYSTEM` et les prompts vision sont codés en dur dans `main.py` (≈690 lignes) ; difficile à faire évoluer.
 - **API non protégée** : CORS `*` (dev uniquement), pas de vérification du token Supabase côté backend, pas de rate limiting.
 - **Qualité non mesurée** : aucun jeu de test, aucun score de retrieval, ajustement des seuils « à la main ».
@@ -55,7 +56,7 @@ lab_flutter/
 
 1. **On garde les embeddings en local** (`bge-m3` + CLIP) : c'est le cœur du RAG, déjà ingéré dans Qdrant. **Aucune réingestion n'est nécessaire** pour changer de LLM.
 2. **On remplace Ollama par l'API Grok (xAI)** pour trois usages : génération des réponses, réécriture des questions de suivi, description d'image (vision).
-3. **On finalise le RAG avant de construire l'agent** (ordre demandé), puis on introduit **LangChain** avec outils + mémoire serveur.
+3. **On finalise le RAG avant de construire l'agent**, puis LangGraph orchestre les outils et la mémoire serveur.
 4. **Telegram devient un second client** du même backend, avec sa propre session de conversation.
 
 ---
@@ -66,7 +67,7 @@ lab_flutter/
 flowchart LR
     F[Flutter<br/>Supabase Auth] -->|JSON / NDJSON| API
     T[Telegram Bot<br/>texte + photos] -->|JSON / NDJSON| API
-    API[FastAPI<br/>Agent LangChain<br/>session_id] -->|chat/completions<br/>streaming| G[Grok API · xAI]
+    API[FastAPI<br/>Agent LangGraph<br/>session_id] -->|chat/completions<br/>streaming| G[Grok API · Groq / xAI]
     API -->|recherche vectorielle| Q[(Qdrant<br/>texte · images · légendes)]
     I[Ingestion locale<br/>BGE-M3 + CLIP] --> Q
     F --> S[(Supabase<br/>auth + JWT)]
@@ -185,21 +186,25 @@ Légende : ⬜ à faire · 🔄 en cours · ✅ terminé
 
 ---
 
-### ⬜ Phase 3 — Agent LangChain
+### 🔄 Phase 3 — Agent LangGraph
 
 *Objectif : passer d'un pipeline figé à un agent qui choisit ses outils et mémorise la conversation.*
 
-- [ ] `requirements.txt` : `langchain`, `langchain-openai`, `langchain-core`.
-- [ ] Créer `backend/agent/` :
+- [x] Décision : utiliser **LangGraph** pour l'orchestration, avec `langchain-core` et `langchain-openai` pour les outils et le modèle compatible OpenAI. Ne pas utiliser `AgentExecutor` ni `ConversationBufferWindowMemory`.
+- [x] `requirements.txt` : `langgraph`, `langchain-openai`, `langchain-core`.
+- [x] Créer `backend/agent/` :
   - `tools.py` : `search_brochure`, `search_images_by_text`, `search_images_by_caption`, `match_uploaded_image` (wrappers des fonctions actuelles).
-  - `prompts.py` : déplacer `SYSTEM_PROMPT`, `REWRITE_SYSTEM` et les prompts vision hors de `main.py`.
-  - `memory.py` : mémoire par `session_id` (`ConversationBufferWindowMemory`, fenêtre 6 tours) — **côté serveur**.
-  - `chain.py` : d'abord une chaîne LCEL simple, puis `AgentExecutor` avec *tool-calling* Grok.
-- [ ] Étendre `ChatRequest` : `session_id: str | None` ; garder `history` pour compatibilité Flutter.
-- [ ] Nouveaux événements NDJSON : `step` (outil utilisé), optionnel `thinking`, en plus de `sources`, `images`, `token`, `done`, `error`.
-- [ ] Streaming via `astream()` / `astream_events()` avec adaptateur NDJSON.
-- [ ] Fallback : si un outil échoue, répondre avec le contexte disponible + message explicite.
-- [ ] **Critère de sortie** : une question nécessitant 2 outils (texte + image) est traitée correctement ; le fil est conservé sur 3 tours avec le même `session_id`.
+  - `prompts.py` : prompts de l'agent et de vision hors de `main.py`.
+  - `memory.py` : mémoire LangGraph par `session_id`, fenêtre de 6 échanges, en RAM côté serveur.
+  - `graph.py` : graphe d'agent avec *tool-calling* Groq et branchement conditionnel des outils.
+- [x] Étendre `ChatRequest` : `session_id: str | None` ; garder `history` pour compatibilité avec les clients actuels.
+- [x] Nouveaux événements NDJSON : `step` (outil et statut), en plus de `sources`, `images`, `token`, `done`, `error`.
+- [x] Streaming via `astream_events()` avec adaptateur NDJSON.
+- [x] En cas d'erreur d'outil, renvoyer les éléments déjà récupérés et un événement `error` explicite.
+- [x] Tests sans appel réseau : cycle multi-outils, mémoire isolée entre sessions sur 3 tours, adaptation NDJSON.
+- [ ] **Validation réelle restante** : lancer une question texte, une question combinant brochure + images, puis 3 tours avec le même `session_id` contre Groq et Qdrant.
+
+> Flutter envoie maintenant un `session_id` UUID par utilisateur ; l'historique client reste transmis pour compatibilité jusqu'à la validation de la mémoire serveur avec Groq et Qdrant.
 
 ---
 
@@ -213,13 +218,16 @@ Légende : ⬜ à faire · 🔄 en cours · ✅ terminé
 
 ---
 
-### ⬜ Phase 5 — Flutter s'adapte à l'agent
+### 🔄 Phase 5 — Flutter s'adapte à l'agent
 
-- [ ] `chat_api.dart` : envoyer `session_id` (UUID généré au login, persisté localement), gérer l'événement `step`.
-- [ ] `chat_models.dart` : ajouter `step` à `ChatChunk`.
-- [ ] `chat_page.dart` : petit badge « Recherche dans la brochure… » pendant les étapes, suppression de l'envoi de l'historique local une fois la mémoire serveur validée.
+- [x] Générer un UUID au login réussi, le persister par utilisateur Supabase et l'envoyer comme `session_id` ; renouveler l'identifiant sur « Nouvelle conversation ».
+- [x] `chat_api.dart` : décoder les événements NDJSON `step`.
+- [x] `chat_models.dart` : ajouter les données d'étape à `ChatChunk`.
+- [x] `chat_page.dart` : afficher la progression des outils de recherche et d'analyse d'image.
+- [ ] Supprimer l'historique client après validation réelle de la mémoire serveur ; il est conservé actuellement comme repli de compatibilité.
 - [ ] Option : TTS de la réponse finale (le package `flutter_tts` est déjà présent).
-- [ ] Tests émulateur / web / appareil physique (`--dart-define=API_BASE_URL=...`).
+- [x] Tests automatisés : `flutter analyze` et `flutter test`.
+- [ ] Test manuel Web / émulateur / appareil physique (`--dart-define=API_BASE_URL=...`).
 - [ ] **Critère de sortie** : streaming fluide, sources/images affichés, mémoire serveur effective.
 
 ---
@@ -254,14 +262,15 @@ Légende : ⬜ à faire · 🔄 en cours · ✅ terminé
 | 2026-12-14 | Remplacer Ollama par l'API Grok | Qualité de rédaction, latence, plus de RAM locale pour le LLM |
 | 2026-12-14 | Conserver BGE-M3 + CLIP en local | Embeddings déjà ingérés, gratuits, privés → zéro réingestion |
 | 2026-12-14 | Finaliser le RAG avant l'agent | Besoin d'une base mesurable avant d'ajouter de la complexité |
-| 2026-12-14 | Agent LangChain avec mémoire par `session_id` | Nécessaire pour partager une conversation entre Flutter et Telegram |
+| 2026-12-14 | Agent LangGraph avec mémoire par `session_id` | Nécessaire pour partager une conversation entre Flutter et Telegram |
+| 2026-12-14 | LangGraph plutôt que `AgentExecutor` | Le graphe explicite l'appel d'outils, le routage conditionnel et l'état de conversation par session |
 | 2026-12-14 | Telegram comme second client, pas un second backend | Une seule source de vérité pour les réponses |
 
 ---
 
 ## 6. Risques et points d'attention
 
-1. **Coût** : la réécriture de requête ajoute un appel Grok par question. Prévoir un interrupteur (`GROK_REWRITE=false`) et un plafond xAI.
+1. **Coût** : un tour d'agent peut appeler plusieurs outils et modèles ; limiter les cycles (récursion) et surveiller les tokens Groq/xAI.
 2. **Noms de modèles** : très évolutifs chez xAI → toujours via variables d'environnement, à confirmer en console.
 3. **Vision** : Grok attend un format `image_url` (data URI) différent du format Ollama ; garder le chemin « pas de correspondance » sans appel VLM.
 4. **Double historique** : si Flutter envoie 6 messages **et** que l'agent a sa mémoire serveur, le prompt grossit et se répète → désactiver l'historique client après validation de la phase 5.
@@ -310,10 +319,10 @@ curl -X POST http://localhost:8000/chat -H "Content-Type: application/json" \
 |---|---|---|---|
 | 1. Figer le RAG | ✅ Terminé | 14/12/2026 | 5/5 questions, snapshots créés, expansion métier ajoutée |
 | 2. Migration Grok | ⬜ À faire | — | Contrat NDJSON inchangé — **je demanderai la clé Grok avant de coder cette phase** |
-| 3. Agent LangChain | ⬜ À faire | — | Outils + mémoire serveur |
+| 3. Agent LangGraph | 🔄 En cours | 14/12/2026 | Outils + mémoire serveur par `session_id` |
 | 4. Backend prod | ⬜ À faire | — | Docker + JWT + rate limit |
-| 5. Flutter | ⬜ À faire | — | `session_id` + event `step` |
+| 5. Flutter | 🔄 En cours | 14/12/2026 | Intégration et tests automatisés faits ; test réel et validation mémoire à faire |
 | 6. Telegram | ⬜ À faire | — | Polling puis webhook |
 | 7. Recette | ⬜ À faire | — | Éval + coûts + README |
 
-> **Prochaine action** : Phase 2 — migration Ollama → Grok. **Je te demanderai la clé `XAI_API_KEY` avant de coder cette phase** (elle restera uniquement dans `backend/.env`). Le contrat NDJSON et l'interface Flutter ne changeront pas.
+> **Prochaine action** : tester le frontend Flutter contre le backend lancé, puis valider la mémoire LangGraph sur plusieurs tours avant de retirer l'historique client. La validation réelle Groq/Qdrant de la phase 3 reste également à faire.

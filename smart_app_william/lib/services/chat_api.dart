@@ -19,14 +19,16 @@ class ChatApiException implements Exception {
 
 class ChatApi {
   /// Version sans streaming (gardée en repli).
-  Future<ChatMessage> ask(String question) async {
+  Future<ChatMessage> ask(String question, {String? sessionId}) async {
     final uri = Uri.parse('${ApiConfig.baseUrl}/chat');
+    final payload = <String, dynamic>{'question': question};
+    if (sessionId != null) payload['session_id'] = sessionId;
     try {
       final response = await http
           .post(
             uri,
             headers: {'Content-Type': 'application/json; charset=utf-8'},
-            body: jsonEncode({'question': question}),
+            body: jsonEncode(payload),
           )
           .timeout(const Duration(seconds: 180));
 
@@ -59,10 +61,11 @@ class ChatApi {
 
   /// Version streaming : émet les sources puis les morceaux de texte.
   /// [history] contient les échanges précédents (mémoire de conversation).
-Stream<ChatChunk> askStream(
+  Stream<ChatChunk> askStream(
     String question, {
     List<ChatMessage> history = const [],
     Uint8List? imageBytes,
+    String? sessionId,
   }) async* {
     final client = createHttpClient();
     try {
@@ -78,6 +81,7 @@ Stream<ChatChunk> askStream(
                 })
             .toList(),
       };
+      if (sessionId != null) payload['session_id'] = sessionId;
       if (imageBytes != null) {
         payload['image_base64'] = base64Encode(imageBytes);
       }
@@ -121,6 +125,13 @@ Stream<ChatChunk> askStream(
               images: (event['images'] as List)
                   .map((i) => ImageResult.fromJson(i as Map<String, dynamic>))
                   .toList(),
+            );
+          case 'step':
+            yield ChatChunk(
+              step: AgentStep(
+                tool: event['tool'] as String,
+                status: event['status'] as String,
+              ),
             );
           case 'done':
             return;
