@@ -10,10 +10,10 @@ from pathlib import Path
 from threading import RLock
 from typing import Literal
 
+from langchain_core.messages import AIMessage, HumanMessage
 from fastapi import FastAPI, Request
 
 from llm import chat_once as llm_chat_once
-from llm import chat_stream as llm_chat_stream
 from llm import vision_once as llm_vision_once
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -24,10 +24,18 @@ from pydantic import BaseModel, Field
 from qdrant_client import QdrantClient
 from sentence_transformers import SentenceTransformer
 
+from agent.graph import build_agent
+from agent.memory import conversation_memory, session_config
+from agent.prompts import (
+    REWRITE_SYSTEM,
+    VISION_SYSTEM_PROMPT,
+)
+from agent.tools import AgentArtifacts, create_tools
 from config import (
     CORS_ORIGINS,
     COLLECTION,
     EMBEDDING_MODEL,
+    GROK_BASE_URL,
     GROK_MAX_TOKENS,
     GROK_MODEL,
     GROK_REWRITE,
@@ -40,22 +48,9 @@ from config import (
     QDRANT_URL,
     TEXT_IMAGE_MODEL,
     TOP_K,
+    XAI_API_KEY,
 )
 from synonyms import expand_query
-
-SYSTEM_PROMPT = (
-    "Tu es l'assistant officiel de l'EMSI (École Marocaine des Sciences de l'Ingénieur). "
-    "Réponds en français, de façon claire et concise, en te basant UNIQUEMENT sur le "
-    "contexte fourni. Tu peux utiliser l'historique de la conversation pour comprendre "
-    "les questions de suivi, mais les faits doivent venir du contexte. Recopie les noms "
-    "propres EXACTEMENT comme ils sont écrits dans le contexte, lettre par lettre. "
-    "Ne déduis jamais qui désignent « lui », « elle » ou un autre pronom à partir des "
-    "seuls extraits documentaires ; si l'historique ne permet pas de le savoir, demande "
-    "une précision. "
-    "Si l'information n'est pas dans le contexte, dis que tu ne la trouves pas dans "
-    "la brochure. N'invente rien. Écris en texte simple : pas de Markdown, pas "
-    "d'astérisques, pas de titres."
-)
 
 GREETINGS = re.compile(
     r"^\s*(bonjour|salut|salam|bonsoir|hello|hi|coucou)\b[\s!.?]*$", re.IGNORECASE
@@ -86,26 +81,12 @@ PLURAL_VISUAL = re.compile(
     re.IGNORECASE,
 )
 
-NO_MATCH_ANSWER = (
-    "Je ne retrouve pas cette image dans la brochure. Je ne reconnais pas les "
-    "visages : je compare seulement avec les images de la brochure."
-)
-
 MAX_HISTORY_MESSAGES = 4  # les 2 derniers échanges
-MAX_HISTORY_CHARS = 400  # par message
 
 # Réécriture des questions de suivi en questions autonomes (un appel court au modèle).
 # Mettre GROK_REWRITE=false dans .env pour désactiver : plus rapide, mais les
 # questions de suivi ("et lui ?", "et pour la deuxième ?") sont moins bien comprises.
 
-REWRITE_SYSTEM = (
-    "Tu reformules des questions pour un moteur de recherche documentaire. "
-    "À partir de l'historique de la conversation et de la dernière question, écris "
-    "UNE question complète et autonome, en français, qui remplace les pronoms et les "
-    "sous-entendus (lui, elle, celle-ci, 'et pour...') par les noms précis présents "
-    "dans l'historique. Si la dernière question est déjà autonome, recopie-la telle "
-    "quelle. Réponds uniquement par la question, sans explication."
-)
 IMAGES_DIR = Path("data/images")
 IMAGE_TOP_K = 4  # nombre maximal d'images (demande au pluriel)
 IMAGE_MIN_SCORE = 0.22  # seuil texte -> image (CLIP)
@@ -176,6 +157,12 @@ class ChatRequest(BaseModel):
     question: str = Field(min_length=1, max_length=1000)
     history: list[HistoryMessage] = Field(default_factory=list, max_length=20)
     image_base64: str | None = None
+    session_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        pattern=r"^[A-Za-z0-9._:-]+$",
+    )
 
 
 class Source(BaseModel):
@@ -332,61 +319,6 @@ def retrieval_query(question: str, history: list[HistoryMessage]) -> str:
     print(f"[rewrite] {time.perf_counter() - t0:.1f}s | {question!r} -> {rewritten!r}")
     return rewritten
 
-def recent_history(history: list[HistoryMessage]) -> list[dict]:
-    """Derniers messages, tronqués, pour limiter la taille du prompt."""
-    return [
-        {"role": m.role, "content": m.content[:MAX_HISTORY_CHARS]}
-        for m in history[-MAX_HISTORY_MESSAGES:]
-    ]
-
-
-def build_messages(
-    question: str, text_points, image_points, history: list[HistoryMessage]
-) -> list[dict]:
-    text_context = "\n\n".join(
-        f"[Page {p.payload['page']}] {p.payload['text']}" for p in text_points
-    )
-    image_contexts = []
-    for point in image_points:
-        context = point.payload.get("context") or ""
-        image_contexts.append(
-            f"[Illustration page {point.payload['page']} - {point.payload['file']}]\n"
-            f"Contexte complet associé : {context or '(aucun texte associé)'}"
-        )
-
-    image_instructions = ""
-    if image_points:
-        image_instructions = (
-            "\n\nDes illustrations pertinentes sont incluses dans les résultats "
-            "d'image de la réponse et affichées directement à l'utilisateur dans "
-            "l'interface. Elles existent donc bien, même si leurs pixels ne sont "
-            "pas envoyés dans ce prompt. Appuie-toi sur leurs contextes complets "
-            "et sur les extraits textuels pour les présenter. Ne dis jamais qu'il "
-            "n'y a pas de photo ou d'image lorsqu'une illustration est listée. "
-            "N'attribue une identité à une personne que si le contexte de la "
-            "brochure associe explicitement cette personne à l'illustration."
-        )
-
-    sections = [f"Extraits textuels :\n{text_context or '(aucun extrait pertinent)'}"]
-    if image_contexts:
-        sections.append(
-            "Illustrations pertinentes (jointes à la réponse et affichées dans "
-            "l'interface) :\n" + "\n\n".join(image_contexts)
-        )
-    full_context = "\n\n".join(sections)
-
-    return [
-        {"role": "system", "content": SYSTEM_PROMPT + image_instructions},
-        *recent_history(history),
-        {
-            "role": "user",
-            "content": (
-                f"Contexte documentaire :\n{full_context}\n\nQuestion : {question}"
-            ),
-        },
-    ]
-
-
 def to_sources(points) -> list[Source]:
     return [
         Source(page=p.payload["page"], score=p.score, text=p.payload["text"][:200])
@@ -424,26 +356,6 @@ def strong_uploaded_image_match(image_points):
         return None
     return best
 
-def uploaded_image_answer(best) -> str:
-    """Réponse fixe (sans LLM) pour une photo reconnue : la légende vient de la brochure."""
-    page = best.payload["page"]
-    parts = [
-        p.strip()
-        for p in (best.payload.get("context") or "").split(" | ")
-        if p.strip()
-    ]
-    caption = " — ".join(p[:120] for p in parts[:2])
-
-    answer = f"Cette image correspond à une image de la page {page} de la brochure EMSI."
-    if caption:
-        answer += f" La brochure l'accompagne de ce texte : « {caption} »."
-    answer += (
-        "\n\n(Il s'agit d'une correspondance avec une image de la brochure, "
-        "pas d'une reconnaissance faciale.)"
-    )
-    return answer
-
-
 def build_uploaded_vlm_text(
     question: str, best, history: list[HistoryMessage]
 ) -> str:
@@ -466,106 +378,9 @@ def build_uploaded_vlm_text(
         for m in history[-MAX_HISTORY_MESSAGES:]
     )
     return (
-        "Tu es l'assistant officiel de l'EMSI (École Marocaine des Sciences de "
-        "l'Ingénieur). Réponds en français, en texte simple (pas de Markdown, pas "
-        "d'astérisques), en 4 phrases maximum.\n\n"
-        "L'utilisateur t'envoie une photo que tu vois. Tu disposes aussi du résultat "
-        "d'une recherche dans la brochure EMSI.\n"
-        "- Si la photo correspond à une image de la brochure : dis-le en citant la "
-        "page, reprends exactement le nom et le titre présents dans le texte de la "
-        "brochure (lettre par lettre), puis décris brièvement ce que tu vois. Précise "
-        "en une courte phrase qu'il s'agit d'une correspondance avec une image de la "
-        "brochure et non d'une reconnaissance faciale.\n"
-        "- Sinon : dis que tu ne retrouves pas cette image dans la brochure, puis "
-        "décris brièvement ce que tu vois (lieu, objets, activité, vêtements).\n"
-        "Ne cherche JAMAIS à identifier une personne d'après son visage. Ne donne un "
-        "nom que s'il figure dans le texte de la brochure fourni et que la photo "
-        "correspond à l'image de la brochure.\n\n"
+        f"{VISION_SYSTEM_PROMPT}\n\n"
         f"{hist}\n\n{info}\n\nQuestion de l'utilisateur : {question}"
     )
-
-
-def build_uploaded_vlm_messages(
-    question: str, image_data_uri: str, best, history: list[HistoryMessage]
-) -> list[dict]:
-    """Messages multimodal (texte + image URL) pour le streaming vision Grok."""
-    if best is not None:
-        context = (best.payload.get("context") or "")[:350]
-        info = (
-            f"Résultat de la recherche dans la brochure : cette photo correspond à "
-            f"une image de la page {best.payload['page']} de la brochure EMSI. "
-            f"Texte associé dans la brochure : {context or '(aucun)'}"
-        )
-    else:
-        info = (
-            "Résultat de la recherche dans la brochure : cette photo ne correspond "
-            "à aucune image de la brochure EMSI."
-        )
-
-    hist = "\n".join(
-        f"{'Utilisateur' if m.role == 'user' else 'Assistant'} : {m.content[:300]}"
-        for m in history[-MAX_HISTORY_MESSAGES:]
-    )
-    return [
-        {
-            "role": "system",
-            "content": (
-                "Tu es l'assistant officiel de l'EMSI (École Marocaine des Sciences de "
-                "l'Ingénieur). Réponds en français, en texte simple (pas de Markdown, "
-                "pas d'astérisques), en 4 phrases maximum.\n\n"
-                "L'utilisateur t'envoie une photo que tu vois. Tu disposes aussi du "
-                "résultat d'une recherche dans la brochure EMSI.\n"
-                "- Si la photo correspond à une image de la brochure : dis-le en citant "
-                "la page, reprends exactement le nom et le titre présents dans le texte "
-                "de la brochure (lettre par lettre), puis décris brièvement ce que tu "
-                "vois. Précise en une courte phrase qu'il s'agit d'une correspondance "
-                "avec une image de la brochure et non d'une reconnaissance faciale.\n"
-                "- Sinon : dis que tu ne retrouves pas cette image dans la brochure, "
-                "puis décris brièvement ce que tu vois (lieu, objets, activité, "
-                "vêtements).\n"
-                "Ne cherche JAMAIS à identifier une personne d'après son visage. Ne "
-                "donne un nom que s'il figure dans le texte de la brochure fourni et "
-                "que la photo correspond à l'image de la brochure."
-            ),
-        },
-        *recent_history(history),
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": f"{hist}\n\n{info}\n\nQuestion : {question}"},
-                {"type": "image_url", "image_url": {"url": image_data_uri}},
-            ],
-        },
-    ]
-
-def build_uploaded_image_messages(
-    question: str, image_point, history: list[HistoryMessage]
-) -> list[dict]:
-    context = image_point.payload.get("context") or ""
-    system_prompt = (
-        SYSTEM_PROMPT
-        + "\n\nL'utilisateur a envoyé une image qui correspond fortement à une "
-        "illustration de la brochure. Réponds avec un texte bref, fluide et "
-        "naturel, jamais en recopiant le contexte brut. Présente ce que montre "
-        "l'illustration en t'appuyant exclusivement sur son contexte. Précise "
-        "brièvement qu'il s'agit d'une correspondance avec une illustration de "
-        "la brochure. Ne prétends pas reconnaître un visage et n'invente aucune "
-        "identité."
-    )
-    user_prompt = (
-        f"L'image envoyée correspond à l'illustration "
-        f"{image_point.payload['file']} de la page "
-        f"{image_point.payload['page']} de la brochure EMSI. Cette illustration "
-        "est jointe à la réponse et affichée à l'utilisateur.\n\n"
-        "Contexte complet associé à cette illustration :\n"
-        f"{context or '(aucun texte associé dans la brochure)'}\n\n"
-        f"Question de l'utilisateur : {question}"
-    )
-    return [
-        {"role": "system", "content": system_prompt},
-        *recent_history(history),
-        {"role": "user", "content": user_prompt},
-    ]
 
 
 def clear_caption_match(caption_points) -> bool:
@@ -577,50 +392,38 @@ def clear_caption_match(caption_points) -> bool:
     return best >= CAPTION_STRONG and best - second >= CAPTION_MARGIN
 
 
-def run_retrieval(req: ChatRequest):
-    # Photo envoyée : on cherche seulement des images proches, sans recherche texte.
-    if req.image_base64:
-        image_points = retrieve_by_image(decode_base64_image(req.image_base64))
-        return [], image_points, []
+def retrieve_relevant_images(question: str, query: str):
+    if not VISUAL_REQUEST.search(question):
+        return []
 
-    q = retrieval_query(req.question, req.history)
-    q = expand_query(q)  # vocabulaire utilisateur -> vocabulaire de la brochure
-    text_points = retrieve_text(q)
+    plural = bool(PLURAL_VISUAL.search(question))
+    caption_points = retrieve_image_captions(query)
+    clip_points = []
 
-    ranked_images = []
-    # Les images ne sont cherchées que si la question les demande.
-    if VISUAL_REQUEST.search(req.question):
-        plural = bool(PLURAL_VISUAL.search(req.question))
-        caption_points = retrieve_image_captions(q)
-        clip_points = []
+    if not plural and clear_caption_match(caption_points):
+        ranked_images = [(caption_points[0].score, caption_points[0])]
+        mode = "légende nette"
+    else:
+        clip_points = retrieve_images(query)
+        limit = IMAGE_TOP_K if plural else 1
+        fused = fuse_image_results(clip_points, caption_points)
+        caption_files = {p.payload["file"] for p in caption_points}
+        supported = [
+            (score, p)
+            for score, p in fused
+            if p.payload["file"] in caption_files or p.score >= CLIP_ONLY_MIN_SCORE
+        ]
+        ranked_images = supported[:limit]
+        mode = "fusion RRF"
 
-        if not plural and clear_caption_match(caption_points):
-            # Une légende répond nettement (nom, titre) : on la garde seule.
-            ranked_images = [(caption_points[0].score, caption_points[0])]
-            mode = "légende nette"
-        else:
-            clip_points = retrieve_images(q)
-            limit = IMAGE_TOP_K if plural else 1
-            fused = fuse_image_results(clip_points, caption_points)
-            # Une image sans appui d'une légende doit être nettement proche (CLIP).
-            caption_files = {p.payload["file"] for p in caption_points}
-            supported = [
-                (score, p)
-                for score, p in fused
-                if p.payload["file"] in caption_files
-                or p.score >= CLIP_ONLY_MIN_SCORE
-            ]
-            ranked_images = supported[:limit]
-            mode = "fusion RRF"
+    print(
+        f"[images] mode={mode} | requête={query[:80]!r} | "
+        f"légendes={[round(p.score, 2) for p in caption_points]} | "
+        f"clip={[round(p.score, 2) for p in clip_points]} | "
+        f"retenues={[p.payload['file'] for _, p in ranked_images]}"
+    )
+    return ranked_images
 
-        print(
-            f"[images] mode={mode} | requête={q[:80]!r} | "
-            f"légendes={[round(p.score, 2) for p in caption_points]} | "
-            f"clip={[round(p.score, 2) for p in clip_points]} | "
-            f"retenues={[p.payload['file'] for _, p in ranked_images]}"
-        )
-    image_points = [p for _, p in ranked_images]
-    return text_points, image_points, ranked_images
 
 def ndjson(event: dict) -> str:
     """Un événement = une ligne JSON (format NDJSON)."""
@@ -652,6 +455,106 @@ def models():
     }
 
 
+def build_request_agent(req: ChatRequest, artifacts: AgentArtifacts):
+    history = req.history if not req.session_id else []
+
+    def search_brochure(query: str):
+        search_query = expand_query(retrieval_query(query, history))
+        points = retrieve_text(search_query)
+        sources = [source.model_dump() for source in to_sources(points)]
+        context = "\n\n".join(
+            f"[Page {point.payload['page']}] {point.payload['text']}"
+            for point in points
+        )
+        return sources, context
+
+    def search_images_by_text(query: str):
+        search_query = expand_query(retrieval_query(query, history))
+        ranked = retrieve_relevant_images(f"images {search_query}", search_query)
+        images = [image.model_dump() for image in to_images(ranked)]
+        context = "\n\n".join(
+            f"[Page {point.payload['page']}] "
+            f"{point.payload.get('context') or '(aucun texte associé)'}"
+            for _, point in ranked
+        )
+        return images, context
+
+    def search_images_by_caption(query: str):
+        search_query = expand_query(retrieval_query(query, history))
+        points = retrieve_image_captions(search_query)
+        ranked = [(point.score, point) for point in points]
+        images = [image.model_dump() for image in to_images(ranked)]
+        context = "\n\n".join(
+            f"[Page {point.payload['page']}] "
+            f"{point.payload.get('context') or '(aucun texte associé)'}"
+            for point in points
+        )
+        return images, context
+
+    image_match_tool = None
+    if req.image_base64:
+        def uploaded_image_match(question: str):
+            image = decode_base64_image(req.image_base64)
+            image_points = retrieve_by_image(image)
+            best = strong_uploaded_image_match(image_points)
+            images = (
+                [image.model_dump() for image in to_images([(best.score, best)])]
+                if best is not None
+                else []
+            )
+            answer = llm_vision_once(
+                image_data_uri=image_to_data_uri(image),
+                text=build_uploaded_vlm_text(question, best, history),
+            )
+            return answer, images
+        image_match_tool = uploaded_image_match
+
+    tools = create_tools(
+        artifacts,
+        brochure_search=search_brochure,
+        image_text_search=search_images_by_text,
+        image_caption_search=search_images_by_caption,
+        uploaded_image_match=image_match_tool,
+    )
+    return build_agent(
+        tools,
+        model_name=GROK_MODEL,
+        base_url=GROK_BASE_URL,
+        api_key=XAI_API_KEY,
+        temperature=GROK_TEMPERATURE,
+        max_tokens=GROK_MAX_TOKENS,
+        checkpointer=conversation_memory if req.session_id else None,
+    )
+
+
+def agent_input(req: ChatRequest) -> dict:
+    messages = []
+    if not req.session_id:
+        for item in req.history:
+            message_type = HumanMessage if item.role == "user" else AIMessage
+            messages.append(message_type(content=item.content))
+    messages.append(HumanMessage(content=req.question))
+    return {"messages": messages}
+
+
+def agent_config(req: ChatRequest) -> dict:
+    config = session_config(req.session_id) if req.session_id else {}
+    config["recursion_limit"] = 12
+    return config
+
+
+def message_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            block.get("text", "")
+            for block in content
+            if isinstance(block, dict) and isinstance(block.get("text"), str)
+        )
+    return ""
+
+
 @app.post("/chat", response_model=ChatResponse)
 def chat(req: ChatRequest):
     """Version sans streaming : la réponse arrive d'un bloc."""
@@ -666,43 +569,24 @@ def chat(req: ChatRequest):
             answer=UNRESOLVED_REFERENCE_ANSWER, sources=[], images=[]
         )
 
-    text_points, image_points, ranked_images = run_retrieval(req)
-
-    if req.image_base64:
-        best = strong_uploaded_image_match(image_points)
-        if best is None:
-            return ChatResponse(answer=NO_MATCH_ANSWER, sources=[], images=[])
-        user_image = image_to_data_uri(decode_base64_image(req.image_base64))
-        answer = llm_vision_once(
-            image_data_uri=user_image,
-            text=build_uploaded_vlm_text(req.question, best),
-        )
-        return ChatResponse(
-            answer=answer,
-            sources=[],
-            images=to_images([(best.score, best)]),
-        )
-
-    response = llm_chat_once(
-        messages=build_messages(req.question, text_points, image_points, req.history),
-        temperature=GROK_TEMPERATURE,
-        max_tokens=GROK_MAX_TOKENS,
-    )
+    artifacts = AgentArtifacts()
+    graph = build_request_agent(req, artifacts)
+    result = graph.invoke(agent_input(req), config=agent_config(req))
+    answer = message_text(result["messages"][-1].content)
+    if not answer:
+        raise RuntimeError("L'agent a terminé sans réponse textuelle.")
     return ChatResponse(
-        answer=response,
-        sources=to_sources(text_points),
-        images=to_images(ranked_images),
+        answer=answer,
+        sources=[Source.model_validate(source) for source in artifacts.sources],
+        images=[ImageResult.model_validate(image) for image in artifacts.images],
     )
 
 
 @app.post("/chat/stream")
-def chat_stream(req: ChatRequest):
-    """Version streaming : événements envoyés au fil de la génération.
+async def chat_stream(req: ChatRequest):
+    """Streaming LangGraph adapté au contrat NDJSON du client Flutter."""
 
-    Types d'événements : sources, images, token, done, error.
-    """
-
-    def generate():
+    async def generate():
         if not req.image_base64 and GREETINGS.match(req.question):
             yield ndjson({"type": "token", "content": GREETING_ANSWER})
             yield ndjson({"type": "done"})
@@ -717,82 +601,87 @@ def chat_stream(req: ChatRequest):
             )
             yield ndjson({"type": "done"})
             return
+
+        artifacts = AgentArtifacts()
+        tools_called = []
+        started_at = time.perf_counter()
+        first_token_at = None
         try:
-            t0 = time.perf_counter()
-            text_points, image_points, ranked_images = run_retrieval(req)
-            t1 = time.perf_counter()
-
-            if req.image_base64:
-                best = strong_uploaded_image_match(image_points)
-                images = to_images([(best.score, best)]) if best is not None else []
-                yield ndjson({"type": "sources", "sources": []})
-                yield ndjson(
-                    {"type": "images", "images": [i.model_dump() for i in images]}
-                )
-
-                # Le modèle de vision voit la photo et rédige toute la réponse.
-                user_image = image_to_data_uri(decode_base64_image(req.image_base64))
-                first_token_at = None
-                for chunk in llm_chat_stream(
-                    model=GROK_VISION_MODEL,
-                    messages=build_uploaded_vlm_messages(
-                        req.question, user_image, best, req.history
-                    ),
-                    temperature=GROK_TEMPERATURE,
-                    max_tokens=GROK_MAX_TOKENS,
+            graph = build_request_agent(req, artifacts)
+            async for event in graph.astream_events(
+                agent_input(req),
+                config=agent_config(req),
+                version="v2",
+            ):
+                event_type = event.get("event")
+                metadata = event.get("metadata", {})
+                if (
+                    event_type == "on_tool_start"
+                    and metadata.get("langgraph_node") == "tools"
                 ):
-                    if content := chunk:
+                    tool_name = event.get("name", "outil")
+                    tools_called.append(tool_name)
+                    yield ndjson(
+                        {
+                            "type": "step",
+                            "tool": tool_name,
+                            "status": "started",
+                        }
+                    )
+                elif (
+                    event_type == "on_tool_end"
+                    and metadata.get("langgraph_node") == "tools"
+                ):
+                    yield ndjson(
+                        {
+                            "type": "step",
+                            "tool": event.get("name", "outil"),
+                            "status": "completed",
+                        }
+                    )
+                elif (
+                    event_type == "on_chat_model_stream"
+                    and metadata.get("langgraph_node") == "agent"
+                ):
+                    content = message_text(event["data"]["chunk"].content)
+                    if content:
                         if first_token_at is None:
                             first_token_at = time.perf_counter()
-                        yield ndjson({"type": "token", "content": chunk})
+                        yield ndjson({"type": "token", "content": content})
 
-                t2 = time.perf_counter()
-                first = f"{first_token_at - t0:.1f}s" if first_token_at else "?"
-                print(
-                    f"[perf] image : recherche={t1 - t0:.1f}s | "
-                    f"premier token={first} | total={t2 - t0:.1f}s"
-                )
-                yield ndjson({"type": "done"})
-                return
-
-            yield ndjson(
-                {
-                    "type": "sources",
-                    "sources": [s.model_dump() for s in to_sources(text_points)],
-                }
+            yield ndjson({"type": "sources", "sources": artifacts.sources})
+            yield ndjson({"type": "images", "images": artifacts.images})
+            first = (
+                f"{first_token_at - started_at:.1f}s" if first_token_at else "?"
             )
-            yield ndjson(
-                {
-                    "type": "images",
-                    "images": [img.model_dump() for img in to_images(ranked_images)],
-                }
-            )
-
-            first_token_at = None
-            for chunk in llm_chat_stream(
-                build_messages(
-                    req.question, text_points, image_points, req.history
-                ),
-                temperature=GROK_TEMPERATURE,
-                max_tokens=GROK_MAX_TOKENS,
-            ):
-                if content := chunk:
-                    if first_token_at is None:
-                        first_token_at = time.perf_counter()
-                    yield ndjson({"type": "token", "content": chunk})
-
-            t2 = time.perf_counter()
-            first = f"{first_token_at - t0:.1f}s" if first_token_at else "?"
             print(
-                f"[perf] recherche={t1 - t0:.1f}s | premier token={first} | "
-                f"total={t2 - t0:.1f}s | imgs={len(ranked_images)} | "
-                f"historique={len(req.history)} msg"
+                f"[agent] total={time.perf_counter() - started_at:.1f}s | "
+                f"premier token={first} | outils={tools_called} | "
+                f"session={req.session_id or 'legacy'}"
             )
             yield ndjson({"type": "done"})
         except Exception as e:
-            import traceback as _tb
             print(f"[stream] erreur : {type(e).__name__}: {e}")
-            _tb.print_exc()
+            traceback.print_exc()
+            if artifacts.sources:
+                yield ndjson({"type": "sources", "sources": artifacts.sources})
+            if artifacts.images:
+                yield ndjson({"type": "images", "images": artifacts.images})
+            evidence_items = [source["text"] for source in artifacts.sources]
+            evidence_items.extend(
+                image["context"] for image in artifacts.images if image["context"]
+            )
+            evidence = " ".join(evidence_items)[:1200]
+            if evidence:
+                yield ndjson(
+                    {
+                        "type": "token",
+                        "content": (
+                            "Je n’ai pas pu terminer la réponse. Voici les extraits "
+                            f"retrouvés : {evidence}"
+                        ),
+                    }
+                )
             yield ndjson({"type": "error", "message": "Erreur pendant la génération."})
 
     return StreamingResponse(

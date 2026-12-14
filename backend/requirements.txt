@@ -9,6 +9,9 @@ fastapi
 uvicorn
 openai
 httpx
+langchain-core
+langchain-openai
+langgraph
 pillow
 numpy
 pyflakes
