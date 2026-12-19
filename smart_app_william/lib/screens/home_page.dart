@@ -134,6 +134,14 @@ class _HomePageState extends State<HomePage> {
                   Navigator.pushNamed(context, '/chat-intro');
                 },
               ),
+              _DrawerItem(
+                icon: Icons.space_dashboard_outlined,
+                title: 'Tableau de bord',
+                onTap: () {
+                  Navigator.pop(context);
+                  Navigator.pushNamed(context, '/dashboard');
+                },
+              ),
               const Padding(
                 padding: EdgeInsets.symmetric(horizontal: 20, vertical: 12),
                 child: Divider(height: 1, color: Color(0xFFE5ECEC)),
@@ -251,16 +259,26 @@ class _HomePageState extends State<HomePage> {
               ),
             ),
             const SizedBox(height: 12),
-            const _SuggestionCard(
+            _SuggestionCard(
               icon: Icons.school_outlined,
               title: 'Les filières disponibles',
               subtitle: 'Découvrez les parcours proposés par l’EMSI.',
+              onTap: () => Navigator.pushNamed(
+                context,
+                '/chat',
+                arguments: 'Quelles sont les filières disponibles à l’EMSI ?',
+              ),
             ),
             const SizedBox(height: 10),
-            const _SuggestionCard(
+            _SuggestionCard(
               icon: Icons.menu_book_outlined,
               title: 'Les programmes',
               subtitle: 'Trouvez des informations sur les formations.',
+              onTap: () => Navigator.pushNamed(
+                context,
+                '/chat',
+                arguments: 'Quels sont les programmes de formation proposés à l’EMSI ?',
+              ),
             ),
           ],
         ),
@@ -310,57 +328,65 @@ class _SuggestionCard extends StatelessWidget {
     required this.icon,
     required this.title,
     required this.subtitle,
+    required this.onTap,
   });
 
   final IconData icon;
   final String title;
   final String subtitle;
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: Colors.white,
+    return Material(
+      color: Colors.white,
+      shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: const Color(0xFFE6EEEE)),
+        side: const BorderSide(color: Color(0xFFE6EEEE)),
       ),
-      child: Row(
-        children: [
-          Container(
-            width: 44,
-            height: 44,
-            decoration: BoxDecoration(
-              color: const Color(0xFFE5F5F0),
-              borderRadius: BorderRadius.circular(14),
-            ),
-            child: Icon(icon, color: const Color(0xFF008C79)),
-          ),
-          const SizedBox(width: 14),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  title,
-                  style: const TextStyle(
-                    color: Color(0xFF17323B),
-                    fontWeight: FontWeight.w700,
-                  ),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Row(
+            children: [
+              Container(
+                width: 44,
+                height: 44,
+                decoration: BoxDecoration(
+                  color: const Color(0xFFE5F5F0),
+                  borderRadius: BorderRadius.circular(14),
                 ),
-                const SizedBox(height: 4),
-                Text(
-                  subtitle,
-                  style: const TextStyle(
-                    color: Color(0xFF71818D),
-                    fontSize: 12,
-                  ),
+                child: Icon(icon, color: const Color(0xFF008C79)),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      style: const TextStyle(
+                        color: Color(0xFF17323B),
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      subtitle,
+                      style: const TextStyle(
+                        color: Color(0xFF71818D),
+                        fontSize: 12,
+                      ),
+                    ),
+                  ],
                 ),
-              ],
-            ),
+              ),
+              const Icon(Icons.chevron_right, color: Color(0xFF98A7AD)),
+            ],
           ),
-          const Icon(Icons.chevron_right, color: Color(0xFF98A7AD)),
-        ],
+        ),
       ),
     );
   }

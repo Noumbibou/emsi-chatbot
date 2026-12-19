@@ -28,12 +28,18 @@ TEXT_IMAGE_MODEL = os.getenv(
 IMAGE_CAPTION_COLLECTION = os.getenv("IMAGE_CAPTION_COLLECTION", "emsi_image_captions")
 
 # Origines autorisées pour le navigateur (Flutter/web et outils de dev).
-# "" => "*" en développement ; en production, lister les origines séparées par des virgules.
+APP_ENV = os.getenv("APP_ENV", "development").lower()
 CORS_ORIGINS = [
     origin.strip()
     for origin in os.getenv("CORS_ORIGINS", "*").split(",")
     if origin.strip()
 ] or ["*"]
+if APP_ENV == "production" and "*" in CORS_ORIGINS:
+    raise RuntimeError("CORS_ORIGINS doit être explicite en production.")
+
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
+SUPABASE_ANON_KEY = os.getenv("SUPABASE_ANON_KEY", "")
+SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
 
 # Timeout du client Qdrant (évite de bloquer indéfiniment si la VM WSL est éteinte).
 QDRANT_TIMEOUT = float(os.getenv("QDRANT_TIMEOUT", "30"))
@@ -69,3 +75,23 @@ GROK_TEMPERATURE = float(os.getenv("GROK_TEMPERATURE", "0.2"))
 GROK_MAX_TOKENS = int(os.getenv("GROK_MAX_TOKENS", "2000"))
 # Désactiver la réécriture de requête si on veut gagner un appel LLM par question.
 GROK_REWRITE = os.getenv("GROK_REWRITE", "true").lower() == "true"
+
+# Transcription audio via une API compatible OpenAI (Groq par défaut).
+AUDIO_TRANSCRIPTION_BASE_URL = os.getenv(
+    "AUDIO_TRANSCRIPTION_BASE_URL", GROK_BASE_URL
+)
+AUDIO_TRANSCRIPTION_API_KEY = os.getenv(
+    "AUDIO_TRANSCRIPTION_API_KEY", XAI_API_KEY
+)
+AUDIO_TRANSCRIPTION_MODEL = os.getenv(
+    "AUDIO_TRANSCRIPTION_MODEL", "whisper-large-v3-turbo"
+)
+
+# Le bot Telegram est un processus séparé; son secret interne ne quitte pas le backend.
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_INTERNAL_TOKEN = os.getenv("TELEGRAM_INTERNAL_TOKEN", "")
+TELEGRAM_BACKEND_URL = os.getenv("TELEGRAM_BACKEND_URL", "http://127.0.0.1:8000")
+TELEGRAM_DATABASE_PATH = os.getenv(
+    "TELEGRAM_DATABASE_PATH",
+    os.path.join(os.path.dirname(__file__), "data", "telegram_history.sqlite3"),
+)

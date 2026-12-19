@@ -5,6 +5,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'config/supabase_config.dart';
 import 'screens/chat_page.dart';
 import 'screens/chat_intro_page.dart';
+import 'screens/dashboard_page.dart';
 import 'screens/home_page.dart';
 import 'screens/login_page.dart';
 import 'screens/register_page.dart';
@@ -94,7 +95,13 @@ class MyApp extends StatelessWidget {
           return HomePage(email: email is String ? email : '');
         },
         '/chat-intro': (context) => const ChatIntroPage(),
-        '/chat': (context) => const ChatPage(),
+        '/dashboard': (context) => DashboardPage(),
+        '/chat': (context) {
+          final question = ModalRoute.of(context)?.settings.arguments;
+          return ChatPage(
+            initialQuestion: question is String ? question : null,
+          );
+        },
       },
     );
   }

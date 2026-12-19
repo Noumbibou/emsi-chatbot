@@ -50,6 +50,7 @@ void main() {
 
     expect(find.text('alice.test@emsi.ma'), findsOneWidget);
     expect(find.text('Alice Test'), findsOneWidget);
+    expect(find.text('Tableau de bord'), findsOneWidget);
     expect(find.text('Paramètres'), findsNothing);
   });
 

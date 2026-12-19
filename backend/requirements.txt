@@ -7,8 +7,13 @@ qdrant-client
 python-dotenv
 fastapi
 uvicorn
+slowapi
 openai
 httpx
+langchain-core
+langchain-openai
+langgraph
 pillow
 numpy
 pyflakes
+python-telegram-bot>=22,<23

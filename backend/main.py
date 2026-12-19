@@ -1,33 +1,53 @@
 import base64
+import binascii
+import asyncio
 import gc
+import hmac
 import io
 import json
+import logging
 import re
+import sqlite3
 import time
 import traceback
 from contextlib import asynccontextmanager
 from pathlib import Path
 from threading import RLock
 from typing import Literal
+from uuid import UUID
 
-from fastapi import FastAPI, Request
+from langchain_core.messages import AIMessage, HumanMessage
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from openai import APIError
 
 from llm import chat_once as llm_chat_once
-from llm import chat_stream as llm_chat_stream
+from llm import transcribe_audio as llm_transcribe_audio
 from llm import vision_once as llm_vision_once
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from qdrant_client import QdrantClient
 from sentence_transformers import SentenceTransformer
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+from slowapi.util import get_remote_address
 
+from auth import AuthenticatedUser, require_authenticated_user
+from agent.graph import build_agent
+from agent.prompts import (
+    REWRITE_SYSTEM,
+    VISION_SYSTEM_PROMPT,
+)
+from agent.tools import AgentArtifacts, create_tools
+from conversation_store import ConversationStoreError, SupabaseConversationStore
 from config import (
     CORS_ORIGINS,
     COLLECTION,
     EMBEDDING_MODEL,
+    GROK_BASE_URL,
     GROK_MAX_TOKENS,
     GROK_MODEL,
     GROK_REWRITE,
@@ -38,23 +58,20 @@ from config import (
     IMAGE_MODEL,
     QDRANT_TIMEOUT,
     QDRANT_URL,
+    SUPABASE_ANON_KEY,
+    SUPABASE_SERVICE_ROLE_KEY,
+    SUPABASE_URL,
+    TELEGRAM_INTERNAL_TOKEN,
     TEXT_IMAGE_MODEL,
     TOP_K,
+    XAI_API_KEY,
 )
 from synonyms import expand_query
-
-SYSTEM_PROMPT = (
-    "Tu es l'assistant officiel de l'EMSI (École Marocaine des Sciences de l'Ingénieur). "
-    "Réponds en français, de façon claire et concise, en te basant UNIQUEMENT sur le "
-    "contexte fourni. Tu peux utiliser l'historique de la conversation pour comprendre "
-    "les questions de suivi, mais les faits doivent venir du contexte. Recopie les noms "
-    "propres EXACTEMENT comme ils sont écrits dans le contexte, lettre par lettre. "
-    "Ne déduis jamais qui désignent « lui », « elle » ou un autre pronom à partir des "
-    "seuls extraits documentaires ; si l'historique ne permet pas de le savoir, demande "
-    "une précision. "
-    "Si l'information n'est pas dans le contexte, dis que tu ne la trouves pas dans "
-    "la brochure. N'invente rien. Écris en texte simple : pas de Markdown, pas "
-    "d'astérisques, pas de titres."
+from telemetry import (
+    TelemetryStore,
+    TokenUsage,
+    collect_token_usage,
+    record_token_usage,
 )
 
 GREETINGS = re.compile(
@@ -86,26 +103,15 @@ PLURAL_VISUAL = re.compile(
     re.IGNORECASE,
 )
 
-NO_MATCH_ANSWER = (
-    "Je ne retrouve pas cette image dans la brochure. Je ne reconnais pas les "
-    "visages : je compare seulement avec les images de la brochure."
-)
-
 MAX_HISTORY_MESSAGES = 4  # les 2 derniers échanges
-MAX_HISTORY_CHARS = 400  # par message
+MAX_AUDIO_BYTES = 10 * 1024 * 1024
+MAX_AUDIO_BASE64_CHARS = 14_000_000
+MIN_TELEGRAM_TOKEN_LENGTH = 32
 
 # Réécriture des questions de suivi en questions autonomes (un appel court au modèle).
 # Mettre GROK_REWRITE=false dans .env pour désactiver : plus rapide, mais les
 # questions de suivi ("et lui ?", "et pour la deuxième ?") sont moins bien comprises.
 
-REWRITE_SYSTEM = (
-    "Tu reformules des questions pour un moteur de recherche documentaire. "
-    "À partir de l'historique de la conversation et de la dernière question, écris "
-    "UNE question complète et autonome, en français, qui remplace les pronoms et les "
-    "sous-entendus (lui, elle, celle-ci, 'et pour...') par les noms précis présents "
-    "dans l'historique. Si la dernière question est déjà autonome, recopie-la telle "
-    "quelle. Réponds uniquement par la question, sans explication."
-)
 IMAGES_DIR = Path("data/images")
 IMAGE_TOP_K = 4  # nombre maximal d'images (demande au pluriel)
 IMAGE_MIN_SCORE = 0.22  # seuil texte -> image (CLIP)
@@ -115,9 +121,46 @@ CAPTION_STRONG = 0.55  # légende très proche de la question (ex. nom + titre)
 CAPTION_MARGIN = 0.02  # écart minimal avec la légende suivante pour trancher seule
 RRF_K = 60
 CLIP_ONLY_MIN_SCORE = 0.27
+IMAGE_QUERY_STOPWORDS = {
+    "affiche",
+    "afficher",
+    "affichez",
+    "de",
+    "des",
+    "directeur",
+    "directrice",
+    "du",
+    "ecole",
+    "école",
+    "emsi",
+    "general",
+    "général",
+    "image",
+    "images",
+    "illustration",
+    "illustrations",
+    "la",
+    "le",
+    "les",
+    "logo",
+    "logos",
+    "montre",
+    "montrez",
+    "moi",
+    "photo",
+    "photos",
+    "voir",
+}
 
 state = {}
 model_lock = RLock()
+logger = logging.getLogger("emsi.dashboard")
+TELEMETRY_DB_PATH = Path(__file__).resolve().parent / "data" / "telemetry.sqlite3"
+EVALUATION_REPORT_PATH = (
+    Path(__file__).resolve().parent / "eval" / "last_report.json"
+)
+_telemetry_store: TelemetryStore | None = None
+_evaluation_lock = asyncio.Lock()
 
 
 def get_model(key: str, name: str) -> SentenceTransformer:
@@ -144,6 +187,9 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="EMSI ChatBot API", lifespan=lifespan)
+limiter = Limiter(key_func=get_remote_address)
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 app.add_middleware(
     CORSMiddleware,
@@ -161,7 +207,6 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
     print(
         f"[422] {request.url.path} | "
         f"content-type={request.headers.get('content-type')!r} | "
-        f"body={str(exc.body)[:200]!r} | "
         f"erreurs={[(e['loc'], e['type']) for e in exc.errors()]}"
     )
     return JSONResponse(status_code=422, content={"detail": "Requête invalide."})
@@ -169,13 +214,42 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
 
 class HistoryMessage(BaseModel):
     role: Literal["user", "assistant"]
-    content: str = Field(max_length=2000)
+    content: str = Field(max_length=5000)
 
 
 class ChatRequest(BaseModel):
-    question: str = Field(min_length=1, max_length=1000)
+    question: str = Field(default="", max_length=5000)
     history: list[HistoryMessage] = Field(default_factory=list, max_length=20)
-    image_base64: str | None = None
+    image_base64: str | None = Field(default=None, max_length=14_000_000)
+    audio_base64: str | None = Field(
+        default=None, max_length=MAX_AUDIO_BASE64_CHARS
+    )
+    audio_mime: Literal[
+        "audio/ogg",
+        "audio/webm",
+        "audio/mp4",
+        "audio/mpeg",
+        "audio/wav",
+        "audio/x-wav",
+        "audio/flac",
+        "audio/aac",
+    ] = "audio/webm"
+    session_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=36,
+        pattern=r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$",
+    )
+
+    @model_validator(mode="after")
+    def require_question_or_attachment(self):
+        if (
+            not self.question.strip()
+            and not self.image_base64
+            and not self.audio_base64
+        ):
+            raise ValueError("Une question, une image ou un audio est requis.")
+        return self
 
 
 class Source(BaseModel):
@@ -197,6 +271,179 @@ class ChatResponse(BaseModel):
     answer: str
     sources: list[Source]
     images: list[ImageResult] = Field(default_factory=list)
+    transcript: str | None = None
+
+
+class ConversationResponse(BaseModel):
+    id: str
+    title: str
+    created_at: str
+    updated_at: str
+
+
+class StoredMessageResponse(BaseModel):
+    id: int
+    role: Literal["user", "assistant"]
+    content: str
+    metadata: dict = Field(default_factory=dict)
+    created_at: str
+
+
+def get_conversation_store() -> SupabaseConversationStore:
+    try:
+        return SupabaseConversationStore()
+    except ConversationStoreError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+
+
+def get_telemetry_store() -> TelemetryStore:
+    global _telemetry_store
+    if _telemetry_store is None:
+        _telemetry_store = TelemetryStore(TELEMETRY_DB_PATH)
+    return _telemetry_store
+
+
+def _record_message_usage(message) -> None:
+    usage = getattr(message, "usage_metadata", None)
+    if not isinstance(usage, dict):
+        response_metadata = getattr(message, "response_metadata", {})
+        usage = (
+            response_metadata.get("token_usage")
+            if isinstance(response_metadata, dict)
+            else None
+        )
+    if isinstance(usage, dict):
+        record_token_usage(
+            usage.get("input_tokens", usage.get("prompt_tokens", 0)),
+            usage.get("output_tokens", usage.get("completion_tokens", 0)),
+        )
+
+
+def _record_request_metrics(
+    user_id: str | None,
+    started_at: float,
+    first_token_at: float | None,
+    usage,
+    succeeded: bool,
+) -> None:
+    if user_id is None:
+        return
+    try:
+        get_telemetry_store().record_request(
+            user_id,
+            latency_ms=(time.perf_counter() - started_at) * 1000,
+            first_token_ms=(
+                (first_token_at - started_at) * 1000
+                if first_token_at is not None
+                else None
+            ),
+            input_tokens=usage.input_tokens,
+            output_tokens=usage.output_tokens,
+            succeeded=succeeded,
+        )
+    except (OSError, sqlite3.Error):
+        logger.exception("Impossible d’enregistrer les métriques du chat.")
+
+
+async def require_owned_conversation(
+    store: SupabaseConversationStore,
+    user: AuthenticatedUser,
+    conversation_id: str | None,
+) -> str:
+    if conversation_id is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Une session de conversation est requise.",
+        )
+    try:
+        conversation = await store.get_conversation(user.id, conversation_id)
+    except ConversationStoreError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="Conversation introuvable.")
+    return conversation_id
+
+
+async def prepare_chat(
+    req: ChatRequest,
+    user: AuthenticatedUser,
+    store: SupabaseConversationStore,
+) -> tuple[ChatRequest, list[HistoryMessage]]:
+    conversation_id = await require_owned_conversation(
+        store, user, req.session_id
+    )
+    try:
+        previous_messages = await store.list_messages(
+            user.id, conversation_id, limit=12
+        )
+        history = [
+            HistoryMessage(role=item["role"], content=item["content"][:5000])
+            for item in previous_messages[-12:]
+        ]
+        if not previous_messages:
+            await store.set_title_if_new(user.id, conversation_id, req.question)
+        await store.add_message(
+            conversation_id,
+            role="user",
+            content=req.question,
+            metadata={
+                "has_image": req.image_base64 is not None,
+                "has_audio": req.audio_base64 is not None,
+            },
+        )
+    except ConversationStoreError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    return req.model_copy(
+        update={"history": history, "audio_base64": None}
+    ), history
+
+
+async def transcribe_chat_audio(
+    req: ChatRequest,
+) -> tuple[ChatRequest, str | None]:
+    if not req.audio_base64:
+        return req, None
+    try:
+        audio_bytes = base64.b64decode(req.audio_base64, validate=True)
+    except (ValueError, binascii.Error) as error:
+        raise HTTPException(status_code=422, detail="Le fichier audio est invalide.") from error
+    if not audio_bytes:
+        raise HTTPException(status_code=422, detail="Le fichier audio est vide.")
+    if len(audio_bytes) > MAX_AUDIO_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="L’audio dépasse la taille maximale de 10 Mo.",
+        )
+    try:
+        transcript = await asyncio.to_thread(
+            llm_transcribe_audio, audio_bytes, req.audio_mime
+        )
+    except APIError as error:
+        print(f"[audio] erreur de transcription : {type(error).__name__}: {error}")
+        raise HTTPException(
+            status_code=502,
+            detail="Le service de transcription audio est indisponible.",
+        ) from error
+    except RuntimeError as error:
+        print(f"[audio] transcription non configurée : {error}")
+        raise HTTPException(
+            status_code=503,
+            detail="La transcription audio n’est pas configurée.",
+        ) from error
+    if not transcript:
+        raise HTTPException(
+            status_code=422,
+            detail="Aucune parole claire n’a été détectée dans l’audio.",
+        )
+    question = "\n\n".join(
+        part for part in (req.question.strip(), transcript) if part
+    )
+    if len(question) > 5000:
+        raise HTTPException(
+            status_code=413,
+            detail="La transcription dépasse la longueur maximale autorisée.",
+        )
+    return req.model_copy(update={"question": question}), transcript
 
 
 def decode_base64_image(b64_str: str) -> Image.Image:
@@ -224,7 +471,8 @@ def image_to_data_uri(img: Image.Image, max_side: int = 896) -> str:
 
 def retrieve_text(query: str):
     """Retrieval texte : texte -> vecteur BGE-M3 -> chunks proches dans Qdrant."""
-    vec = state["embedder"].encode(query, normalize_embeddings=True).tolist()
+    with model_lock:
+        vec = state["embedder"].encode(query, normalize_embeddings=True).tolist()
     result = state["qdrant"].query_points(
         collection_name=COLLECTION, query=vec, limit=TOP_K
     )
@@ -249,11 +497,13 @@ def retrieve_image_captions(query: str):
     """Retrieval texte -> légendes : BGE-M3 sur le texte qui accompagne chaque image."""
     if not state["qdrant"].collection_exists(IMAGE_CAPTION_COLLECTION):
         return []
-    vec = state["embedder"].encode(query, normalize_embeddings=True).tolist()
+    with model_lock:
+        vec = state["embedder"].encode(query, normalize_embeddings=True).tolist()
     result = state["qdrant"].query_points(
         collection_name=IMAGE_CAPTION_COLLECTION, query=vec, limit=IMAGE_TOP_K * 2
     )
-    return [p for p in result.points if p.score >= CAPTION_MIN_SCORE]
+    points = [p for p in result.points if p.score >= CAPTION_MIN_SCORE]
+    return filter_image_captions(query, points)
 
 
 def retrieve_by_image(img: Image.Image):
@@ -332,60 +582,6 @@ def retrieval_query(question: str, history: list[HistoryMessage]) -> str:
     print(f"[rewrite] {time.perf_counter() - t0:.1f}s | {question!r} -> {rewritten!r}")
     return rewritten
 
-def recent_history(history: list[HistoryMessage]) -> list[dict]:
-    """Derniers messages, tronqués, pour limiter la taille du prompt."""
-    return [
-        {"role": m.role, "content": m.content[:MAX_HISTORY_CHARS]}
-        for m in history[-MAX_HISTORY_MESSAGES:]
-    ]
-
-
-def build_messages(
-    question: str, text_points, image_points, history: list[HistoryMessage]
-) -> list[dict]:
-    text_context = "\n\n".join(
-        f"[Page {p.payload['page']}] {p.payload['text']}" for p in text_points
-    )
-    image_contexts = []
-    for point in image_points:
-        context = point.payload.get("context") or ""
-        image_contexts.append(
-            f"[Illustration page {point.payload['page']} - {point.payload['file']}]\n"
-            f"Contexte complet associé : {context or '(aucun texte associé)'}"
-        )
-
-    image_instructions = ""
-    if image_points:
-        image_instructions = (
-            "\n\nDes illustrations pertinentes sont incluses dans les résultats "
-            "d'image de la réponse et affichées directement à l'utilisateur dans "
-            "l'interface. Elles existent donc bien, même si leurs pixels ne sont "
-            "pas envoyés dans ce prompt. Appuie-toi sur leurs contextes complets "
-            "et sur les extraits textuels pour les présenter. Ne dis jamais qu'il "
-            "n'y a pas de photo ou d'image lorsqu'une illustration est listée. "
-            "N'attribue une identité à une personne que si le contexte de la "
-            "brochure associe explicitement cette personne à l'illustration."
-        )
-
-    sections = [f"Extraits textuels :\n{text_context or '(aucun extrait pertinent)'}"]
-    if image_contexts:
-        sections.append(
-            "Illustrations pertinentes (jointes à la réponse et affichées dans "
-            "l'interface) :\n" + "\n\n".join(image_contexts)
-        )
-    full_context = "\n\n".join(sections)
-
-    return [
-        {"role": "system", "content": SYSTEM_PROMPT + image_instructions},
-        *recent_history(history),
-        {
-            "role": "user",
-            "content": (
-                f"Contexte documentaire :\n{full_context}\n\nQuestion : {question}"
-            ),
-        },
-    ]
-
 
 def to_sources(points) -> list[Source]:
     return [
@@ -424,26 +620,6 @@ def strong_uploaded_image_match(image_points):
         return None
     return best
 
-def uploaded_image_answer(best) -> str:
-    """Réponse fixe (sans LLM) pour une photo reconnue : la légende vient de la brochure."""
-    page = best.payload["page"]
-    parts = [
-        p.strip()
-        for p in (best.payload.get("context") or "").split(" | ")
-        if p.strip()
-    ]
-    caption = " — ".join(p[:120] for p in parts[:2])
-
-    answer = f"Cette image correspond à une image de la page {page} de la brochure EMSI."
-    if caption:
-        answer += f" La brochure l'accompagne de ce texte : « {caption} »."
-    answer += (
-        "\n\n(Il s'agit d'une correspondance avec une image de la brochure, "
-        "pas d'une reconnaissance faciale.)"
-    )
-    return answer
-
-
 def build_uploaded_vlm_text(
     question: str, best, history: list[HistoryMessage]
 ) -> str:
@@ -466,106 +642,9 @@ def build_uploaded_vlm_text(
         for m in history[-MAX_HISTORY_MESSAGES:]
     )
     return (
-        "Tu es l'assistant officiel de l'EMSI (École Marocaine des Sciences de "
-        "l'Ingénieur). Réponds en français, en texte simple (pas de Markdown, pas "
-        "d'astérisques), en 4 phrases maximum.\n\n"
-        "L'utilisateur t'envoie une photo que tu vois. Tu disposes aussi du résultat "
-        "d'une recherche dans la brochure EMSI.\n"
-        "- Si la photo correspond à une image de la brochure : dis-le en citant la "
-        "page, reprends exactement le nom et le titre présents dans le texte de la "
-        "brochure (lettre par lettre), puis décris brièvement ce que tu vois. Précise "
-        "en une courte phrase qu'il s'agit d'une correspondance avec une image de la "
-        "brochure et non d'une reconnaissance faciale.\n"
-        "- Sinon : dis que tu ne retrouves pas cette image dans la brochure, puis "
-        "décris brièvement ce que tu vois (lieu, objets, activité, vêtements).\n"
-        "Ne cherche JAMAIS à identifier une personne d'après son visage. Ne donne un "
-        "nom que s'il figure dans le texte de la brochure fourni et que la photo "
-        "correspond à l'image de la brochure.\n\n"
+        f"{VISION_SYSTEM_PROMPT}\n\n"
         f"{hist}\n\n{info}\n\nQuestion de l'utilisateur : {question}"
     )
-
-
-def build_uploaded_vlm_messages(
-    question: str, image_data_uri: str, best, history: list[HistoryMessage]
-) -> list[dict]:
-    """Messages multimodal (texte + image URL) pour le streaming vision Grok."""
-    if best is not None:
-        context = (best.payload.get("context") or "")[:350]
-        info = (
-            f"Résultat de la recherche dans la brochure : cette photo correspond à "
-            f"une image de la page {best.payload['page']} de la brochure EMSI. "
-            f"Texte associé dans la brochure : {context or '(aucun)'}"
-        )
-    else:
-        info = (
-            "Résultat de la recherche dans la brochure : cette photo ne correspond "
-            "à aucune image de la brochure EMSI."
-        )
-
-    hist = "\n".join(
-        f"{'Utilisateur' if m.role == 'user' else 'Assistant'} : {m.content[:300]}"
-        for m in history[-MAX_HISTORY_MESSAGES:]
-    )
-    return [
-        {
-            "role": "system",
-            "content": (
-                "Tu es l'assistant officiel de l'EMSI (École Marocaine des Sciences de "
-                "l'Ingénieur). Réponds en français, en texte simple (pas de Markdown, "
-                "pas d'astérisques), en 4 phrases maximum.\n\n"
-                "L'utilisateur t'envoie une photo que tu vois. Tu disposes aussi du "
-                "résultat d'une recherche dans la brochure EMSI.\n"
-                "- Si la photo correspond à une image de la brochure : dis-le en citant "
-                "la page, reprends exactement le nom et le titre présents dans le texte "
-                "de la brochure (lettre par lettre), puis décris brièvement ce que tu "
-                "vois. Précise en une courte phrase qu'il s'agit d'une correspondance "
-                "avec une image de la brochure et non d'une reconnaissance faciale.\n"
-                "- Sinon : dis que tu ne retrouves pas cette image dans la brochure, "
-                "puis décris brièvement ce que tu vois (lieu, objets, activité, "
-                "vêtements).\n"
-                "Ne cherche JAMAIS à identifier une personne d'après son visage. Ne "
-                "donne un nom que s'il figure dans le texte de la brochure fourni et "
-                "que la photo correspond à l'image de la brochure."
-            ),
-        },
-        *recent_history(history),
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": f"{hist}\n\n{info}\n\nQuestion : {question}"},
-                {"type": "image_url", "image_url": {"url": image_data_uri}},
-            ],
-        },
-    ]
-
-def build_uploaded_image_messages(
-    question: str, image_point, history: list[HistoryMessage]
-) -> list[dict]:
-    context = image_point.payload.get("context") or ""
-    system_prompt = (
-        SYSTEM_PROMPT
-        + "\n\nL'utilisateur a envoyé une image qui correspond fortement à une "
-        "illustration de la brochure. Réponds avec un texte bref, fluide et "
-        "naturel, jamais en recopiant le contexte brut. Présente ce que montre "
-        "l'illustration en t'appuyant exclusivement sur son contexte. Précise "
-        "brièvement qu'il s'agit d'une correspondance avec une illustration de "
-        "la brochure. Ne prétends pas reconnaître un visage et n'invente aucune "
-        "identité."
-    )
-    user_prompt = (
-        f"L'image envoyée correspond à l'illustration "
-        f"{image_point.payload['file']} de la page "
-        f"{image_point.payload['page']} de la brochure EMSI. Cette illustration "
-        "est jointe à la réponse et affichée à l'utilisateur.\n\n"
-        "Contexte complet associé à cette illustration :\n"
-        f"{context or '(aucun texte associé dans la brochure)'}\n\n"
-        f"Question de l'utilisateur : {question}"
-    )
-    return [
-        {"role": "system", "content": system_prompt},
-        *recent_history(history),
-        {"role": "user", "content": user_prompt},
-    ]
 
 
 def clear_caption_match(caption_points) -> bool:
@@ -577,50 +656,70 @@ def clear_caption_match(caption_points) -> bool:
     return best >= CAPTION_STRONG and best - second >= CAPTION_MARGIN
 
 
-def run_retrieval(req: ChatRequest):
-    # Photo envoyée : on cherche seulement des images proches, sans recherche texte.
-    if req.image_base64:
-        image_points = retrieve_by_image(decode_base64_image(req.image_base64))
-        return [], image_points, []
+def image_identity_terms(query: str) -> set[str]:
+    terms = {
+        term.casefold()
+        for term in re.findall(r"[^\W_]+", query, flags=re.UNICODE)
+        if term.casefold() not in IMAGE_QUERY_STOPWORDS
+    }
+    return terms if len(terms) >= 2 else set()
 
-    q = retrieval_query(req.question, req.history)
-    q = expand_query(q)  # vocabulaire utilisateur -> vocabulaire de la brochure
-    text_points = retrieve_text(q)
 
-    ranked_images = []
-    # Les images ne sont cherchées que si la question les demande.
-    if VISUAL_REQUEST.search(req.question):
-        plural = bool(PLURAL_VISUAL.search(req.question))
-        caption_points = retrieve_image_captions(q)
-        clip_points = []
-
-        if not plural and clear_caption_match(caption_points):
-            # Une légende répond nettement (nom, titre) : on la garde seule.
-            ranked_images = [(caption_points[0].score, caption_points[0])]
-            mode = "légende nette"
-        else:
-            clip_points = retrieve_images(q)
-            limit = IMAGE_TOP_K if plural else 1
-            fused = fuse_image_results(clip_points, caption_points)
-            # Une image sans appui d'une légende doit être nettement proche (CLIP).
-            caption_files = {p.payload["file"] for p in caption_points}
-            supported = [
-                (score, p)
-                for score, p in fused
-                if p.payload["file"] in caption_files
-                or p.score >= CLIP_ONLY_MIN_SCORE
-            ]
-            ranked_images = supported[:limit]
-            mode = "fusion RRF"
-
-        print(
-            f"[images] mode={mode} | requête={q[:80]!r} | "
-            f"légendes={[round(p.score, 2) for p in caption_points]} | "
-            f"clip={[round(p.score, 2) for p in clip_points]} | "
-            f"retenues={[p.payload['file'] for _, p in ranked_images]}"
+def filter_image_captions(query: str, points: list) -> list:
+    required_terms = image_identity_terms(query)
+    if not required_terms:
+        return points
+    return [
+        point
+        for point in points
+        if required_terms.issubset(
+            {
+                term.casefold()
+                for term in re.findall(
+                    r"[^\W_]+", point.payload.get("context", ""), flags=re.UNICODE
+                )
+            }
         )
-    image_points = [p for _, p in ranked_images]
-    return text_points, image_points, ranked_images
+    ]
+
+
+def retrieve_relevant_images(question: str, query: str):
+    if not VISUAL_REQUEST.search(question):
+        return []
+
+    plural = bool(PLURAL_VISUAL.search(question))
+    caption_points = retrieve_image_captions(query)
+    clip_points = []
+
+    identity_terms = image_identity_terms(query)
+    if identity_terms:
+        limit = IMAGE_TOP_K if plural else 1
+        ranked_images = [(point.score, point) for point in caption_points[:limit]]
+        mode = "identité vérifiée"
+    elif not plural and clear_caption_match(caption_points):
+        ranked_images = [(caption_points[0].score, caption_points[0])]
+        mode = "légende nette"
+    else:
+        clip_points = retrieve_images(query)
+        limit = IMAGE_TOP_K if plural else 1
+        fused = fuse_image_results(clip_points, caption_points)
+        caption_files = {p.payload["file"] for p in caption_points}
+        supported = [
+            (score, p)
+            for score, p in fused
+            if p.payload["file"] in caption_files or p.score >= CLIP_ONLY_MIN_SCORE
+        ]
+        ranked_images = supported[:limit]
+        mode = "fusion RRF"
+
+    print(
+        f"[images] mode={mode} | requête={query[:80]!r} | "
+        f"légendes={[round(p.score, 2) for p in caption_points]} | "
+        f"clip={[round(p.score, 2) for p in clip_points]} | "
+        f"retenues={[p.payload['file'] for _, p in ranked_images]}"
+    )
+    return ranked_images
+
 
 def ndjson(event: dict) -> str:
     """Un événement = une ligne JSON (format NDJSON)."""
@@ -629,7 +728,141 @@ def ndjson(event: dict) -> str:
 
 @app.get("/health")
 def health():
-    return {"status": "ok"}
+    auth_configured = bool(SUPABASE_URL and SUPABASE_ANON_KEY)
+    conversation_store_configured = bool(
+        SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY
+    )
+    return {
+        "status": (
+            "ok" if auth_configured and conversation_store_configured else "degraded"
+        ),
+        "auth_configured": auth_configured,
+        "conversation_store_configured": conversation_store_configured,
+    }
+
+
+@app.get("/conversations", response_model=list[ConversationResponse])
+async def list_conversations(
+    user: AuthenticatedUser = Depends(require_authenticated_user),
+    store: SupabaseConversationStore = Depends(get_conversation_store),
+):
+    try:
+        return await store.list_conversations(user.id)
+    except ConversationStoreError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+
+
+@app.post(
+    "/conversations",
+    response_model=ConversationResponse,
+    status_code=201,
+)
+async def create_conversation(
+    user: AuthenticatedUser = Depends(require_authenticated_user),
+    store: SupabaseConversationStore = Depends(get_conversation_store),
+):
+    try:
+        return await store.create_conversation(user.id)
+    except ConversationStoreError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+
+
+@app.get(
+    "/conversations/{conversation_id}/messages",
+    response_model=list[StoredMessageResponse],
+)
+async def get_conversation_messages(
+    conversation_id: UUID,
+    user: AuthenticatedUser = Depends(require_authenticated_user),
+    store: SupabaseConversationStore = Depends(get_conversation_store),
+):
+    conversation_id = str(conversation_id)
+    await require_owned_conversation(store, user, conversation_id)
+    try:
+        return await store.list_messages(user.id, conversation_id)
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except ConversationStoreError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+
+
+@app.delete("/conversations/{conversation_id}", status_code=204)
+async def delete_conversation(
+    conversation_id: UUID,
+    user: AuthenticatedUser = Depends(require_authenticated_user),
+    store: SupabaseConversationStore = Depends(get_conversation_store),
+):
+    try:
+        deleted = await store.delete_conversation(user.id, str(conversation_id))
+    except ConversationStoreError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Conversation introuvable.")
+    return Response(status_code=204)
+
+
+@app.get("/dashboard/metrics")
+async def dashboard_metrics(
+    user: AuthenticatedUser = Depends(require_authenticated_user),
+    telemetry: TelemetryStore = Depends(get_telemetry_store),
+):
+    return telemetry.summary(user.id)
+
+
+@app.get("/dashboard/evaluation")
+async def dashboard_evaluation(
+    user: AuthenticatedUser = Depends(require_authenticated_user),
+):
+    if not EVALUATION_REPORT_PATH.exists():
+        return {"report": None}
+    try:
+        report = json.loads(EVALUATION_REPORT_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise HTTPException(
+            status_code=503,
+            detail="Le dernier rapport d’évaluation est illisible.",
+        ) from error
+    if not isinstance(report, dict) or not isinstance(report.get("summary"), dict):
+        raise HTTPException(
+            status_code=503,
+            detail="Le dernier rapport d’évaluation est invalide.",
+        )
+    return {"report": report}
+
+
+def _run_agent_evaluation() -> dict:
+    from eval.run_eval import run_evaluation
+
+    if "embedder" not in state or "qdrant" not in state:
+        raise RuntimeError("Les modèles de recherche ne sont pas initialisés.")
+    with model_lock:
+        return run_evaluation(
+            state["embedder"],
+            state["qdrant"],
+            report_path=EVALUATION_REPORT_PATH,
+        )
+
+
+@app.post("/dashboard/evaluation/run")
+@limiter.limit("1/minute")
+async def run_dashboard_evaluation(
+    request: Request,
+    user: AuthenticatedUser = Depends(require_authenticated_user),
+):
+    if _evaluation_lock.locked():
+        raise HTTPException(
+            status_code=409,
+            detail="Une évaluation est déjà en cours.",
+        )
+    async with _evaluation_lock:
+        try:
+            return await asyncio.to_thread(_run_agent_evaluation)
+        except Exception as error:
+            logger.exception("Échec du benchmark de retrieval.")
+            raise HTTPException(
+                status_code=503,
+                detail="Impossible de lancer l’évaluation. Vérifiez Qdrant et réessayez.",
+            ) from error
 
 
 @app.get("/v1/models")
@@ -652,58 +885,207 @@ def models():
     }
 
 
-@app.post("/chat", response_model=ChatResponse)
-def chat(req: ChatRequest):
-    """Version sans streaming : la réponse arrive d'un bloc."""
-    if not req.image_base64 and GREETINGS.match(req.question):
-        return ChatResponse(answer=GREETING_ANSWER, sources=[], images=[])
-    if (
-        not req.image_base64
-        and not req.history
-        and UNRESOLVED_REFERENCE.match(req.question)
-    ):
-        return ChatResponse(
-            answer=UNRESOLVED_REFERENCE_ANSWER, sources=[], images=[]
+def build_request_agent(req: ChatRequest, artifacts: AgentArtifacts):
+    history = req.history
+
+    def search_brochure(query: str):
+        search_query = expand_query(retrieval_query(query, history))
+        points = retrieve_text(search_query)
+        sources = [source.model_dump() for source in to_sources(points)]
+        context = "\n\n".join(
+            f"[Page {point.payload['page']}] {point.payload['text']}"
+            for point in points
         )
+        return sources, context
 
-    text_points, image_points, ranked_images = run_retrieval(req)
+    def search_images_by_text(query: str):
+        search_query = expand_query(retrieval_query(query, history))
+        ranked = retrieve_relevant_images(req.question, search_query)
+        images = [image.model_dump() for image in to_images(ranked)]
+        context = "\n\n".join(
+            f"[Page {point.payload['page']}] "
+            f"{point.payload.get('context') or '(aucun texte associé)'}"
+            for _, point in ranked
+        )
+        return images, context
 
+    def search_images_by_caption(query: str):
+        if not VISUAL_REQUEST.search(req.question):
+            return [], ""
+        search_query = expand_query(retrieval_query(query, history))
+        points = retrieve_image_captions(search_query)
+        limit = IMAGE_TOP_K if PLURAL_VISUAL.search(req.question) else 1
+        points = points[:limit]
+        ranked = [(point.score, point) for point in points]
+        images = [image.model_dump() for image in to_images(ranked)]
+        context = "\n\n".join(
+            f"[Page {point.payload['page']}] "
+            f"{point.payload.get('context') or '(aucun texte associé)'}"
+            for point in points
+        )
+        return images, context
+
+    image_match_tool = None
     if req.image_base64:
-        best = strong_uploaded_image_match(image_points)
-        if best is None:
-            return ChatResponse(answer=NO_MATCH_ANSWER, sources=[], images=[])
-        user_image = image_to_data_uri(decode_base64_image(req.image_base64))
-        answer = llm_vision_once(
-            image_data_uri=user_image,
-            text=build_uploaded_vlm_text(req.question, best),
-        )
-        return ChatResponse(
-            answer=answer,
-            sources=[],
-            images=to_images([(best.score, best)]),
-        )
+        def uploaded_image_match(question: str):
+            image = decode_base64_image(req.image_base64)
+            image_points = retrieve_by_image(image)
+            best = strong_uploaded_image_match(image_points)
+            images = (
+                [image.model_dump() for image in to_images([(best.score, best)])]
+                if best is not None
+                else []
+            )
+            answer = llm_vision_once(
+                image_data_uri=image_to_data_uri(image),
+                text=build_uploaded_vlm_text(question, best, history),
+            )
+            return answer, images
+        image_match_tool = uploaded_image_match
 
-    response = llm_chat_once(
-        messages=build_messages(req.question, text_points, image_points, req.history),
+    tools = create_tools(
+        artifacts,
+        brochure_search=search_brochure,
+        image_text_search=search_images_by_text,
+        image_caption_search=search_images_by_caption,
+        uploaded_image_match=image_match_tool,
+    )
+    return build_agent(
+        tools,
+        model_name=GROK_MODEL,
+        base_url=GROK_BASE_URL,
+        api_key=XAI_API_KEY,
         temperature=GROK_TEMPERATURE,
         max_tokens=GROK_MAX_TOKENS,
-    )
-    return ChatResponse(
-        answer=response,
-        sources=to_sources(text_points),
-        images=to_images(ranked_images),
+        checkpointer=None,
     )
 
 
-@app.post("/chat/stream")
-def chat_stream(req: ChatRequest):
-    """Version streaming : événements envoyés au fil de la génération.
+def agent_input(req: ChatRequest) -> dict:
+    messages = []
+    for item in req.history:
+        message_type = HumanMessage if item.role == "user" else AIMessage
+        messages.append(message_type(content=item.content))
+    messages.append(HumanMessage(content=req.question))
+    return {"messages": messages, "tool_rounds": 0}
 
-    Types d'événements : sources, images, token, done, error.
-    """
 
-    def generate():
+def agent_config() -> dict:
+    return {"recursion_limit": 12}
+
+
+def message_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            block.get("text", "")
+            for block in content
+            if isinstance(block, dict) and isinstance(block.get("text"), str)
+        )
+    return ""
+
+
+@app.post("/chat", response_model=ChatResponse)
+@limiter.limit("30/minute")
+async def chat(
+    req: ChatRequest,
+    request: Request,
+    user: AuthenticatedUser = Depends(require_authenticated_user),
+    store: SupabaseConversationStore = Depends(get_conversation_store),
+):
+    """Version sans streaming : la réponse arrive d'un bloc."""
+    req, transcript = await transcribe_chat_audio(req)
+    req, _ = await prepare_chat(req, user, store)
+    started_at = time.perf_counter()
+    succeeded = False
+    with collect_token_usage() as usage:
+        try:
+            if not req.image_base64 and GREETINGS.match(req.question):
+                answer = GREETING_ANSWER
+                await store.add_message(
+                    req.session_id, role="assistant", content=answer
+                )
+                succeeded = True
+                return ChatResponse(
+                    answer=answer, sources=[], images=[], transcript=transcript
+                )
+            if (
+                not req.image_base64
+                and not req.history
+                and UNRESOLVED_REFERENCE.match(req.question)
+            ):
+                await store.add_message(
+                    req.session_id,
+                    role="assistant",
+                    content=UNRESOLVED_REFERENCE_ANSWER,
+                )
+                succeeded = True
+                return ChatResponse(
+                    answer=UNRESOLVED_REFERENCE_ANSWER,
+                    sources=[],
+                    images=[],
+                    transcript=transcript,
+                )
+
+            artifacts = AgentArtifacts(
+                max_images=IMAGE_TOP_K if PLURAL_VISUAL.search(req.question) else 1
+            )
+            graph = build_request_agent(req, artifacts)
+            result = await asyncio.to_thread(
+                graph.invoke, agent_input(req), config=agent_config()
+            )
+            for message in result["messages"]:
+                _record_message_usage(message)
+            answer = message_text(result["messages"][-1].content)
+            if not answer:
+                raise RuntimeError("L'agent a terminé sans réponse textuelle.")
+            await store.add_message(
+                req.session_id,
+                role="assistant",
+                content=answer,
+                metadata={
+                    "sources": artifacts.sources,
+                    "images": artifacts.images,
+                },
+            )
+            succeeded = True
+            return ChatResponse(
+                answer=answer,
+                sources=[
+                    Source.model_validate(source) for source in artifacts.sources
+                ],
+                images=[
+                    ImageResult.model_validate(image) for image in artifacts.images
+                ],
+                transcript=transcript,
+            )
+        finally:
+            _record_request_metrics(user.id, started_at, None, usage, succeeded)
+
+
+def agent_stream_response(
+    req: ChatRequest,
+    *,
+    store: SupabaseConversationStore | None,
+    transcript: str | None,
+    owner_id: str | None = None,
+) -> StreamingResponse:
+    async def generate():
+        started_at = time.perf_counter()
+        first_token_at = None
+        succeeded = False
+        if transcript is not None:
+            yield ndjson({"type": "transcript", "content": transcript})
         if not req.image_base64 and GREETINGS.match(req.question):
+            if store is not None:
+                await store.add_message(
+                    req.session_id, role="assistant", content=GREETING_ANSWER
+                )
+            succeeded = True
+            _record_request_metrics(
+                owner_id, started_at, first_token_at, TokenUsage(), succeeded
+            )
             yield ndjson({"type": "token", "content": GREETING_ANSWER})
             yield ndjson({"type": "done"})
             return
@@ -712,91 +1094,175 @@ def chat_stream(req: ChatRequest):
             and not req.history
             and UNRESOLVED_REFERENCE.match(req.question)
         ):
-            yield ndjson(
-                {"type": "token", "content": UNRESOLVED_REFERENCE_ANSWER}
+            if store is not None:
+                await store.add_message(
+                    req.session_id,
+                    role="assistant",
+                    content=UNRESOLVED_REFERENCE_ANSWER,
+                )
+            succeeded = True
+            _record_request_metrics(
+                owner_id, started_at, first_token_at, TokenUsage(), succeeded
             )
+            yield ndjson({"type": "token", "content": UNRESOLVED_REFERENCE_ANSWER})
             yield ndjson({"type": "done"})
             return
+
+        artifacts = AgentArtifacts(
+            max_images=IMAGE_TOP_K if PLURAL_VISUAL.search(req.question) else 1
+        )
+        tools_called = []
+        answer_parts = []
+        usage_scope = collect_token_usage()
+        usage = usage_scope.__enter__()
         try:
-            t0 = time.perf_counter()
-            text_points, image_points, ranked_images = run_retrieval(req)
-            t1 = time.perf_counter()
-
-            if req.image_base64:
-                best = strong_uploaded_image_match(image_points)
-                images = to_images([(best.score, best)]) if best is not None else []
-                yield ndjson({"type": "sources", "sources": []})
-                yield ndjson(
-                    {"type": "images", "images": [i.model_dump() for i in images]}
-                )
-
-                # Le modèle de vision voit la photo et rédige toute la réponse.
-                user_image = image_to_data_uri(decode_base64_image(req.image_base64))
-                first_token_at = None
-                for chunk in llm_chat_stream(
-                    model=GROK_VISION_MODEL,
-                    messages=build_uploaded_vlm_messages(
-                        req.question, user_image, best, req.history
-                    ),
-                    temperature=GROK_TEMPERATURE,
-                    max_tokens=GROK_MAX_TOKENS,
+            graph = build_request_agent(req, artifacts)
+            async for event in graph.astream_events(
+                agent_input(req),
+                config=agent_config(),
+                version="v2",
+            ):
+                event_type = event.get("event")
+                metadata = event.get("metadata", {})
+                if (
+                    event_type == "on_tool_start"
+                    and metadata.get("langgraph_node") == "tools"
                 ):
-                    if content := chunk:
+                    tool_name = event.get("name", "outil")
+                    tools_called.append(tool_name)
+                    yield ndjson(
+                        {
+                            "type": "step",
+                            "tool": tool_name,
+                            "status": "started",
+                        }
+                    )
+                elif (
+                    event_type == "on_tool_end"
+                    and metadata.get("langgraph_node") == "tools"
+                ):
+                    yield ndjson(
+                        {
+                            "type": "step",
+                            "tool": event.get("name", "outil"),
+                            "status": "completed",
+                        }
+                    )
+                elif (
+                    event_type == "on_chat_model_stream"
+                    and metadata.get("langgraph_node") in {"agent", "finalize"}
+                ):
+                    content = message_text(event["data"]["chunk"].content)
+                    if content:
+                        answer_parts.append(content)
                         if first_token_at is None:
                             first_token_at = time.perf_counter()
-                        yield ndjson({"type": "token", "content": chunk})
+                        yield ndjson({"type": "token", "content": content})
+                elif (
+                    event_type == "on_chat_model_end"
+                    and metadata.get("langgraph_node") in {"agent", "finalize"}
+                ):
+                    _record_message_usage(event.get("data", {}).get("output"))
 
-                t2 = time.perf_counter()
-                first = f"{first_token_at - t0:.1f}s" if first_token_at else "?"
-                print(
-                    f"[perf] image : recherche={t1 - t0:.1f}s | "
-                    f"premier token={first} | total={t2 - t0:.1f}s"
+            if store is not None:
+                await store.add_message(
+                    req.session_id,
+                    role="assistant",
+                    content="".join(answer_parts),
+                    metadata={
+                        "sources": artifacts.sources,
+                        "images": artifacts.images,
+                    },
                 )
-                yield ndjson({"type": "done"})
-                return
-
-            yield ndjson(
-                {
-                    "type": "sources",
-                    "sources": [s.model_dump() for s in to_sources(text_points)],
-                }
-            )
-            yield ndjson(
-                {
-                    "type": "images",
-                    "images": [img.model_dump() for img in to_images(ranked_images)],
-                }
-            )
-
-            first_token_at = None
-            for chunk in llm_chat_stream(
-                build_messages(
-                    req.question, text_points, image_points, req.history
-                ),
-                temperature=GROK_TEMPERATURE,
-                max_tokens=GROK_MAX_TOKENS,
-            ):
-                if content := chunk:
-                    if first_token_at is None:
-                        first_token_at = time.perf_counter()
-                    yield ndjson({"type": "token", "content": chunk})
-
-            t2 = time.perf_counter()
-            first = f"{first_token_at - t0:.1f}s" if first_token_at else "?"
+            succeeded = True
+            yield ndjson({"type": "sources", "sources": artifacts.sources})
+            yield ndjson({"type": "images", "images": artifacts.images})
+            first = f"{first_token_at - started_at:.1f}s" if first_token_at else "?"
             print(
-                f"[perf] recherche={t1 - t0:.1f}s | premier token={first} | "
-                f"total={t2 - t0:.1f}s | imgs={len(ranked_images)} | "
-                f"historique={len(req.history)} msg"
+                f"[agent] total={time.perf_counter() - started_at:.1f}s | "
+                f"premier token={first} | outils={tools_called} | "
+                f"session={req.session_id or 'telegram'}"
             )
             yield ndjson({"type": "done"})
         except Exception as e:
-            import traceback as _tb
             print(f"[stream] erreur : {type(e).__name__}: {e}")
-            _tb.print_exc()
-            yield ndjson({"type": "error", "message": "Erreur pendant la génération."})
+            traceback.print_exc()
+            if store is not None and answer_parts:
+                await store.add_message(
+                    req.session_id,
+                    role="assistant",
+                    content="".join(answer_parts),
+                    metadata={
+                        "partial": True,
+                        "sources": artifacts.sources,
+                        "images": artifacts.images,
+                    },
+                )
+            if artifacts.sources:
+                yield ndjson({"type": "sources", "sources": artifacts.sources})
+            if artifacts.images:
+                yield ndjson({"type": "images", "images": artifacts.images})
+            yield ndjson(
+                {
+                    "type": "token",
+                    "content": (
+                        "J’ai trouvé des éléments pertinents, mais je n’ai pas pu "
+                        "terminer leur synthèse. Veuillez réessayer."
+                        if artifacts.sources or artifacts.images
+                        else "Je n’ai pas pu terminer la recherche. Veuillez réessayer."
+                    ),
+                }
+            )
+            yield ndjson(
+                {"type": "error", "message": "Erreur pendant la génération."}
+            )
+        finally:
+            usage_scope.__exit__(None, None, None)
+            _record_request_metrics(
+                owner_id, started_at, first_token_at, usage, succeeded
+            )
 
     return StreamingResponse(
         generate(),
         media_type="application/x-ndjson",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@app.post("/chat/stream")
+@limiter.limit("30/minute")
+async def chat_stream(
+    req: ChatRequest,
+    request: Request,
+    user: AuthenticatedUser = Depends(require_authenticated_user),
+    store: SupabaseConversationStore = Depends(get_conversation_store),
+):
+    """Streaming LangGraph adapté au contrat NDJSON du client Flutter."""
+    req, transcript = await transcribe_chat_audio(req)
+    req, _ = await prepare_chat(req, user, store)
+    return agent_stream_response(
+        req, store=store, transcript=transcript, owner_id=user.id
+    )
+
+
+@app.post("/telegram/chat/stream")
+@limiter.limit("30/minute")
+async def telegram_chat_stream(
+    req: ChatRequest,
+    request: Request,
+    telegram_token: str = Header(default="", alias="X-Telegram-Token"),
+):
+    """Endpoint NDJSON privé consommé uniquement par le bot Telegram."""
+    if len(TELEGRAM_INTERNAL_TOKEN) < MIN_TELEGRAM_TOKEN_LENGTH:
+        raise HTTPException(
+            status_code=503,
+            detail="Le secret interne Telegram doit contenir au moins 32 caractères.",
+        )
+    if not hmac.compare_digest(
+        telegram_token.encode("utf-8"),
+        TELEGRAM_INTERNAL_TOKEN.encode("utf-8"),
+    ):
+        raise HTTPException(status_code=401, detail="Authentification invalide.")
+    req, transcript = await transcribe_chat_audio(req)
+    req = req.model_copy(update={"audio_base64": None})
+    return agent_stream_response(req, store=None, transcript=transcript)

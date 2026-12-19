@@ -267,7 +267,7 @@ class _LoginPageState extends State<LoginPage> {
                           ScaffoldMessenger.of(context).showSnackBar(
                             const SnackBar(
                               content: Text(
-                                'Impossible de se connecter à Supabase.',
+                                'Impossible de se connecter ou de préparer la session du chatbot.',
                               ),
                               backgroundColor: Color(0xFF8A2821),
                             ),

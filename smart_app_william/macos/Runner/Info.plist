@@ -26,6 +26,8 @@
 	<string>$(PRODUCT_COPYRIGHT)</string>
 	<key>NSMainNibFile</key>
 	<string>MainMenu</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Le microphone sert à enregistrer vos questions vocales pour l’assistant EMSI.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 </dict>
