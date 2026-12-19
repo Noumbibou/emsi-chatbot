@@ -116,6 +116,38 @@ def summarize(results: list[dict]) -> dict:
     }
 
 
+def run_evaluation(
+    model,
+    client,
+    *,
+    top_k: int = TOP_K,
+    expand: bool = True,
+    report_path: Path = DEFAULT_REPORT,
+) -> dict:
+    questions = load_questions()
+    results = [
+        evaluate(question, model, client, top_k, expand=expand)
+        for question in questions
+    ]
+    report = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "config": {
+            "qdrant_url": QDRANT_URL,
+            "collection": COLLECTION,
+            "embedding_model": EMBEDDING_MODEL,
+            "top_k": top_k,
+            "expansion_enabled": expand,
+        },
+        "summary": summarize(results),
+        "results": results,
+    }
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(
+        json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    return report
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--top-k", type=int, default=TOP_K)
@@ -129,18 +161,21 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    questions = load_questions()
     print(f"Modèle d'embedding : {EMBEDDING_MODEL}")
     print(f"Qdrant : {QDRANT_URL} | collection : {COLLECTION} | top_k={args.top_k}")
+    questions = load_questions()
     print(f"Chargement de {len(questions)} questions...\n")
 
     model = SentenceTransformer(EMBEDDING_MODEL)
     client = QdrantClient(url=QDRANT_URL, timeout=30)
-
-    results = []
-    for question in questions:
-        result = evaluate(question, model, client, args.top_k, expand=not args.no_expand)
-        results.append(result)
+    report = run_evaluation(
+        model,
+        client,
+        top_k=args.top_k,
+        expand=not args.no_expand,
+        report_path=args.report,
+    )
+    for result in report["results"]:
         status = "OK " if result["hit"] else "MISS"
         print(
             f"[{status}] {result['id']} | {result['question']}\n"
@@ -154,26 +189,11 @@ def main() -> int:
         if args.verbose:
             print(f"       scores : {result['top_scores']}")
 
-    summary = summarize(results)
+    summary = report["summary"]
     print("\n=== RÉSUMÉ ===")
     for key, value in summary.items():
         print(f"{key:>18} : {value}")
 
-    report = {
-        "generated_at": datetime.now(timezone.utc).isoformat(),
-        "config": {
-            "qdrant_url": QDRANT_URL,
-            "collection": COLLECTION,
-            "embedding_model": EMBEDDING_MODEL,
-            "top_k": args.top_k,
-            "expansion_enabled": not args.no_expand,
-        },
-        "summary": summary,
-        "results": results,
-    }
-    args.report.write_text(
-        json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
     print(f"\nRapport écrit dans {args.report}")
 
     if args.strict and summary["hit_rate"] < 1.0:

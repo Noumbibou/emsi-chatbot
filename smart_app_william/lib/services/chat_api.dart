@@ -7,6 +7,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../config/api_config.dart';
 import '../models/chat_models.dart';
+import '../models/dashboard_models.dart';
 import 'http_client_factory.dart'
     if (dart.library.js_interop) 'http_client_factory_web.dart';
 
@@ -145,6 +146,84 @@ class ChatApi {
       throw ChatApiException('Le serveur met trop de temps à répondre.');
     } on http.ClientException {
       throw ChatApiException('Impossible de joindre le serveur.');
+    } finally {
+      client.close();
+    }
+  }
+
+  Future<DashboardMetrics> loadDashboardMetrics() async {
+    final client = createHttpClient();
+    try {
+      final response = await client
+          .get(_uri('dashboard/metrics'), headers: _headers())
+          .timeout(const Duration(seconds: 30));
+      if (response.statusCode != 200) {
+        throw ChatApiException(
+          _serverErrorMessage(response.statusCode, response.body),
+        );
+      }
+      return DashboardMetrics.fromJson(
+        jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>,
+      );
+    } on TimeoutException {
+      throw ChatApiException('Le serveur met trop de temps à répondre.');
+    } on http.ClientException {
+      throw ChatApiException('Impossible de joindre le serveur.');
+    } on FormatException {
+      throw ChatApiException('Les métriques reçues sont illisibles.');
+    } finally {
+      client.close();
+    }
+  }
+
+  Future<EvaluationReport?> loadLatestEvaluation() async {
+    final client = createHttpClient();
+    try {
+      final response = await client
+          .get(_uri('dashboard/evaluation'), headers: _headers())
+          .timeout(const Duration(seconds: 30));
+      if (response.statusCode != 200) {
+        throw ChatApiException(
+          _serverErrorMessage(response.statusCode, response.body),
+        );
+      }
+      final data =
+          jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
+      final report = data['report'];
+      return report == null
+          ? null
+          : EvaluationReport.fromJson(report as Map<String, dynamic>);
+    } on TimeoutException {
+      throw ChatApiException('Le serveur met trop de temps à répondre.');
+    } on http.ClientException {
+      throw ChatApiException('Impossible de joindre le serveur.');
+    } on FormatException {
+      throw ChatApiException('Le rapport d’évaluation est illisible.');
+    } finally {
+      client.close();
+    }
+  }
+
+  Future<EvaluationReport> runEvaluation() async {
+    final client = createHttpClient();
+    try {
+      final response = await client
+          .post(_uri('dashboard/evaluation/run'), headers: _headers())
+          .timeout(const Duration(minutes: 5));
+      if (response.statusCode != 200) {
+        throw ChatApiException(
+          _serverErrorMessage(response.statusCode, response.body),
+        );
+      }
+      return EvaluationReport.fromJson(
+        jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>,
+      );
+    } on TimeoutException {
+      throw ChatApiException('L’évaluation prend trop de temps. Réessayez.');
+    } on http.ClientException {
+      throw ChatApiException('Impossible de joindre le serveur.');
+    } on FormatException {
+      throw ChatApiException('Le rapport d’évaluation est illisible.');
     } finally {
       client.close();
     }

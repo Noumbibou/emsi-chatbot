@@ -56,6 +56,7 @@ def build_agent(
             temperature=temperature,
             max_tokens=max_tokens,
             streaming=True,
+            stream_usage=True,
         )
         agent_model = final_model.bind_tools(tools)
     else:

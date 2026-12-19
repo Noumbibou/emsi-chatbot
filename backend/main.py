@@ -5,7 +5,9 @@ import gc
 import hmac
 import io
 import json
+import logging
 import re
+import sqlite3
 import time
 import traceback
 from contextlib import asynccontextmanager
@@ -65,6 +67,12 @@ from config import (
     XAI_API_KEY,
 )
 from synonyms import expand_query
+from telemetry import (
+    TelemetryStore,
+    TokenUsage,
+    collect_token_usage,
+    record_token_usage,
+)
 
 GREETINGS = re.compile(
     r"^\s*(bonjour|salut|salam|bonsoir|hello|hi|coucou)\b[\s!.?]*$", re.IGNORECASE
@@ -146,6 +154,13 @@ IMAGE_QUERY_STOPWORDS = {
 
 state = {}
 model_lock = RLock()
+logger = logging.getLogger("emsi.dashboard")
+TELEMETRY_DB_PATH = Path(__file__).resolve().parent / "data" / "telemetry.sqlite3"
+EVALUATION_REPORT_PATH = (
+    Path(__file__).resolve().parent / "eval" / "last_report.json"
+)
+_telemetry_store: TelemetryStore | None = None
+_evaluation_lock = asyncio.Lock()
 
 
 def get_model(key: str, name: str) -> SentenceTransformer:
@@ -281,6 +296,55 @@ def get_conversation_store() -> SupabaseConversationStore:
         raise HTTPException(status_code=503, detail=str(error)) from error
 
 
+def get_telemetry_store() -> TelemetryStore:
+    global _telemetry_store
+    if _telemetry_store is None:
+        _telemetry_store = TelemetryStore(TELEMETRY_DB_PATH)
+    return _telemetry_store
+
+
+def _record_message_usage(message) -> None:
+    usage = getattr(message, "usage_metadata", None)
+    if not isinstance(usage, dict):
+        response_metadata = getattr(message, "response_metadata", {})
+        usage = (
+            response_metadata.get("token_usage")
+            if isinstance(response_metadata, dict)
+            else None
+        )
+    if isinstance(usage, dict):
+        record_token_usage(
+            usage.get("input_tokens", usage.get("prompt_tokens", 0)),
+            usage.get("output_tokens", usage.get("completion_tokens", 0)),
+        )
+
+
+def _record_request_metrics(
+    user_id: str | None,
+    started_at: float,
+    first_token_at: float | None,
+    usage,
+    succeeded: bool,
+) -> None:
+    if user_id is None:
+        return
+    try:
+        get_telemetry_store().record_request(
+            user_id,
+            latency_ms=(time.perf_counter() - started_at) * 1000,
+            first_token_ms=(
+                (first_token_at - started_at) * 1000
+                if first_token_at is not None
+                else None
+            ),
+            input_tokens=usage.input_tokens,
+            output_tokens=usage.output_tokens,
+            succeeded=succeeded,
+        )
+    except (OSError, sqlite3.Error):
+        logger.exception("Impossible d’enregistrer les métriques du chat.")
+
+
 async def require_owned_conversation(
     store: SupabaseConversationStore,
     user: AuthenticatedUser,
@@ -407,7 +471,8 @@ def image_to_data_uri(img: Image.Image, max_side: int = 896) -> str:
 
 def retrieve_text(query: str):
     """Retrieval texte : texte -> vecteur BGE-M3 -> chunks proches dans Qdrant."""
-    vec = state["embedder"].encode(query, normalize_embeddings=True).tolist()
+    with model_lock:
+        vec = state["embedder"].encode(query, normalize_embeddings=True).tolist()
     result = state["qdrant"].query_points(
         collection_name=COLLECTION, query=vec, limit=TOP_K
     )
@@ -432,7 +497,8 @@ def retrieve_image_captions(query: str):
     """Retrieval texte -> légendes : BGE-M3 sur le texte qui accompagne chaque image."""
     if not state["qdrant"].collection_exists(IMAGE_CAPTION_COLLECTION):
         return []
-    vec = state["embedder"].encode(query, normalize_embeddings=True).tolist()
+    with model_lock:
+        vec = state["embedder"].encode(query, normalize_embeddings=True).tolist()
     result = state["qdrant"].query_points(
         collection_name=IMAGE_CAPTION_COLLECTION, query=vec, limit=IMAGE_TOP_K * 2
     )
@@ -735,6 +801,70 @@ async def delete_conversation(
     return Response(status_code=204)
 
 
+@app.get("/dashboard/metrics")
+async def dashboard_metrics(
+    user: AuthenticatedUser = Depends(require_authenticated_user),
+    telemetry: TelemetryStore = Depends(get_telemetry_store),
+):
+    return telemetry.summary(user.id)
+
+
+@app.get("/dashboard/evaluation")
+async def dashboard_evaluation(
+    user: AuthenticatedUser = Depends(require_authenticated_user),
+):
+    if not EVALUATION_REPORT_PATH.exists():
+        return {"report": None}
+    try:
+        report = json.loads(EVALUATION_REPORT_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise HTTPException(
+            status_code=503,
+            detail="Le dernier rapport d’évaluation est illisible.",
+        ) from error
+    if not isinstance(report, dict) or not isinstance(report.get("summary"), dict):
+        raise HTTPException(
+            status_code=503,
+            detail="Le dernier rapport d’évaluation est invalide.",
+        )
+    return {"report": report}
+
+
+def _run_agent_evaluation() -> dict:
+    from eval.run_eval import run_evaluation
+
+    if "embedder" not in state or "qdrant" not in state:
+        raise RuntimeError("Les modèles de recherche ne sont pas initialisés.")
+    with model_lock:
+        return run_evaluation(
+            state["embedder"],
+            state["qdrant"],
+            report_path=EVALUATION_REPORT_PATH,
+        )
+
+
+@app.post("/dashboard/evaluation/run")
+@limiter.limit("1/minute")
+async def run_dashboard_evaluation(
+    request: Request,
+    user: AuthenticatedUser = Depends(require_authenticated_user),
+):
+    if _evaluation_lock.locked():
+        raise HTTPException(
+            status_code=409,
+            detail="Une évaluation est déjà en cours.",
+        )
+    async with _evaluation_lock:
+        try:
+            return await asyncio.to_thread(_run_agent_evaluation)
+        except Exception as error:
+            logger.exception("Échec du benchmark de retrieval.")
+            raise HTTPException(
+                status_code=503,
+                detail="Impossible de lancer l’évaluation. Vérifiez Qdrant et réessayez.",
+            ) from error
+
+
 @app.get("/v1/models")
 def models():
     """Compatibilite avec les clients OpenAI qui interrogent la liste des modeles."""
@@ -867,54 +997,71 @@ async def chat(
     """Version sans streaming : la réponse arrive d'un bloc."""
     req, transcript = await transcribe_chat_audio(req)
     req, _ = await prepare_chat(req, user, store)
-    if not req.image_base64 and GREETINGS.match(req.question):
-        answer = GREETING_ANSWER
-        await store.add_message(req.session_id, role="assistant", content=answer)
-        return ChatResponse(
-            answer=answer, sources=[], images=[], transcript=transcript
-        )
-    if (
-        not req.image_base64
-        and not req.history
-        and UNRESOLVED_REFERENCE.match(req.question)
-    ):
-        await store.add_message(
-            req.session_id,
-            role="assistant",
-            content=UNRESOLVED_REFERENCE_ANSWER,
-        )
-        return ChatResponse(
-            answer=UNRESOLVED_REFERENCE_ANSWER,
-            sources=[],
-            images=[],
-            transcript=transcript,
-        )
+    started_at = time.perf_counter()
+    succeeded = False
+    with collect_token_usage() as usage:
+        try:
+            if not req.image_base64 and GREETINGS.match(req.question):
+                answer = GREETING_ANSWER
+                await store.add_message(
+                    req.session_id, role="assistant", content=answer
+                )
+                succeeded = True
+                return ChatResponse(
+                    answer=answer, sources=[], images=[], transcript=transcript
+                )
+            if (
+                not req.image_base64
+                and not req.history
+                and UNRESOLVED_REFERENCE.match(req.question)
+            ):
+                await store.add_message(
+                    req.session_id,
+                    role="assistant",
+                    content=UNRESOLVED_REFERENCE_ANSWER,
+                )
+                succeeded = True
+                return ChatResponse(
+                    answer=UNRESOLVED_REFERENCE_ANSWER,
+                    sources=[],
+                    images=[],
+                    transcript=transcript,
+                )
 
-    artifacts = AgentArtifacts(
-        max_images=IMAGE_TOP_K if PLURAL_VISUAL.search(req.question) else 1
-    )
-    graph = build_request_agent(req, artifacts)
-    result = await asyncio.to_thread(
-        graph.invoke, agent_input(req), config=agent_config()
-    )
-    answer = message_text(result["messages"][-1].content)
-    if not answer:
-        raise RuntimeError("L'agent a terminé sans réponse textuelle.")
-    await store.add_message(
-        req.session_id,
-        role="assistant",
-        content=answer,
-        metadata={
-            "sources": artifacts.sources,
-            "images": artifacts.images,
-        },
-    )
-    return ChatResponse(
-        answer=answer,
-        sources=[Source.model_validate(source) for source in artifacts.sources],
-        images=[ImageResult.model_validate(image) for image in artifacts.images],
-        transcript=transcript,
-    )
+            artifacts = AgentArtifacts(
+                max_images=IMAGE_TOP_K if PLURAL_VISUAL.search(req.question) else 1
+            )
+            graph = build_request_agent(req, artifacts)
+            result = await asyncio.to_thread(
+                graph.invoke, agent_input(req), config=agent_config()
+            )
+            for message in result["messages"]:
+                _record_message_usage(message)
+            answer = message_text(result["messages"][-1].content)
+            if not answer:
+                raise RuntimeError("L'agent a terminé sans réponse textuelle.")
+            await store.add_message(
+                req.session_id,
+                role="assistant",
+                content=answer,
+                metadata={
+                    "sources": artifacts.sources,
+                    "images": artifacts.images,
+                },
+            )
+            succeeded = True
+            return ChatResponse(
+                answer=answer,
+                sources=[
+                    Source.model_validate(source) for source in artifacts.sources
+                ],
+                images=[
+                    ImageResult.model_validate(image) for image in artifacts.images
+                ],
+                transcript=transcript,
+            )
+        finally:
+            _record_request_metrics(user.id, started_at, None, usage, succeeded)
 
 
 def agent_stream_response(
@@ -922,8 +1069,12 @@ def agent_stream_response(
     *,
     store: SupabaseConversationStore | None,
     transcript: str | None,
+    owner_id: str | None = None,
 ) -> StreamingResponse:
     async def generate():
+        started_at = time.perf_counter()
+        first_token_at = None
+        succeeded = False
         if transcript is not None:
             yield ndjson({"type": "transcript", "content": transcript})
         if not req.image_base64 and GREETINGS.match(req.question):
@@ -931,6 +1082,10 @@ def agent_stream_response(
                 await store.add_message(
                     req.session_id, role="assistant", content=GREETING_ANSWER
                 )
+            succeeded = True
+            _record_request_metrics(
+                owner_id, started_at, first_token_at, TokenUsage(), succeeded
+            )
             yield ndjson({"type": "token", "content": GREETING_ANSWER})
             yield ndjson({"type": "done"})
             return
@@ -945,9 +1100,11 @@ def agent_stream_response(
                     role="assistant",
                     content=UNRESOLVED_REFERENCE_ANSWER,
                 )
-            yield ndjson(
-                {"type": "token", "content": UNRESOLVED_REFERENCE_ANSWER}
+            succeeded = True
+            _record_request_metrics(
+                owner_id, started_at, first_token_at, TokenUsage(), succeeded
             )
+            yield ndjson({"type": "token", "content": UNRESOLVED_REFERENCE_ANSWER})
             yield ndjson({"type": "done"})
             return
 
@@ -955,9 +1112,9 @@ def agent_stream_response(
             max_images=IMAGE_TOP_K if PLURAL_VISUAL.search(req.question) else 1
         )
         tools_called = []
-        started_at = time.perf_counter()
-        first_token_at = None
         answer_parts = []
+        usage_scope = collect_token_usage()
+        usage = usage_scope.__enter__()
         try:
             graph = build_request_agent(req, artifacts)
             async for event in graph.astream_events(
@@ -1001,6 +1158,11 @@ def agent_stream_response(
                         if first_token_at is None:
                             first_token_at = time.perf_counter()
                         yield ndjson({"type": "token", "content": content})
+                elif (
+                    event_type == "on_chat_model_end"
+                    and metadata.get("langgraph_node") in {"agent", "finalize"}
+                ):
+                    _record_message_usage(event.get("data", {}).get("output"))
 
             if store is not None:
                 await store.add_message(
@@ -1012,11 +1174,10 @@ def agent_stream_response(
                         "images": artifacts.images,
                     },
                 )
+            succeeded = True
             yield ndjson({"type": "sources", "sources": artifacts.sources})
             yield ndjson({"type": "images", "images": artifacts.images})
-            first = (
-                f"{first_token_at - started_at:.1f}s" if first_token_at else "?"
-            )
+            first = f"{first_token_at - started_at:.1f}s" if first_token_at else "?"
             print(
                 f"[agent] total={time.perf_counter() - started_at:.1f}s | "
                 f"premier token={first} | outils={tools_called} | "
@@ -1052,7 +1213,14 @@ def agent_stream_response(
                     ),
                 }
             )
-            yield ndjson({"type": "error", "message": "Erreur pendant la génération."})
+            yield ndjson(
+                {"type": "error", "message": "Erreur pendant la génération."}
+            )
+        finally:
+            usage_scope.__exit__(None, None, None)
+            _record_request_metrics(
+                owner_id, started_at, first_token_at, usage, succeeded
+            )
 
     return StreamingResponse(
         generate(),
@@ -1072,7 +1240,9 @@ async def chat_stream(
     """Streaming LangGraph adapté au contrat NDJSON du client Flutter."""
     req, transcript = await transcribe_chat_audio(req)
     req, _ = await prepare_chat(req, user, store)
-    return agent_stream_response(req, store=store, transcript=transcript)
+    return agent_stream_response(
+        req, store=store, transcript=transcript, owner_id=user.id
+    )
 
 
 @app.post("/telegram/chat/stream")

@@ -134,6 +134,14 @@ class _HomePageState extends State<HomePage> {
                   Navigator.pushNamed(context, '/chat-intro');
                 },
               ),
+              _DrawerItem(
+                icon: Icons.space_dashboard_outlined,
+                title: 'Tableau de bord',
+                onTap: () {
+                  Navigator.pop(context);
+                  Navigator.pushNamed(context, '/dashboard');
+                },
+              ),
               const Padding(
                 padding: EdgeInsets.symmetric(horizontal: 20, vertical: 12),
                 child: Divider(height: 1, color: Color(0xFFE5ECEC)),

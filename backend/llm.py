@@ -32,6 +32,7 @@ from config import (
     GROK_VISION_MODEL,
     XAI_API_KEY,
 )
+from telemetry import record_token_usage
 
 logger = logging.getLogger("emsi.llm")
 
@@ -110,6 +111,10 @@ def chat_once(
     content = completion.choices[0].message.content or ""
     usage = getattr(completion, "usage", None)
     if usage:
+        record_token_usage(
+            getattr(usage, "prompt_tokens", 0),
+            getattr(usage, "completion_tokens", 0),
+        )
         logger.info(
             "[llm] model=%s prompt=%d completion=%d total=%d",
             model or GROK_MODEL,
@@ -167,4 +172,10 @@ def vision_once(
         temperature=GROK_TEMPERATURE,
         max_tokens=GROK_MAX_TOKENS,
     )
+    usage = getattr(completion, "usage", None)
+    if usage:
+        record_token_usage(
+            getattr(usage, "prompt_tokens", 0),
+            getattr(usage, "completion_tokens", 0),
+        )
     return completion.choices[0].message.content or ""

@@ -1,6 +1,8 @@
 import base64
 import json
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -10,6 +12,7 @@ from starlette.requests import Request
 
 import main
 from auth import AuthenticatedUser
+from telemetry import TelemetryStore
 
 
 SESSION_ID = "b1c8b52f-c7ac-41a6-a816-a1c7501d0172"
@@ -81,6 +84,21 @@ class EventGraph:
             "metadata": {"langgraph_node": "finalize"},
             "data": {"chunk": AIMessageChunk(content=" finale")},
         }
+        yield {
+            "event": "on_chat_model_end",
+            "name": "ChatOpenAI",
+            "metadata": {"langgraph_node": "finalize"},
+            "data": {
+                "output": AIMessage(
+                    content="",
+                    usage_metadata={
+                        "input_tokens": 23,
+                        "output_tokens": 7,
+                        "total_tokens": 30,
+                    },
+                )
+            },
+        }
 
 
 class FailingGraph:
@@ -91,6 +109,30 @@ class FailingGraph:
 
 
 class ChatStreamTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stream_records_token_usage_for_authenticated_user(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            telemetry = TelemetryStore(
+                Path(temporary_directory) / "telemetry.sqlite3"
+            )
+            with (
+                patch.object(main, "get_telemetry_store", return_value=telemetry),
+                patch.object(main, "build_request_agent", return_value=EventGraph()),
+            ):
+                response = main.agent_stream_response(
+                    main.ChatRequest(question="test"),
+                    store=None,
+                    transcript=None,
+                    owner_id=USER.id,
+                )
+                chunks = [chunk async for chunk in response.body_iterator]
+
+            events = [json.loads(chunk) for chunk in chunks]
+            self.assertEqual(events[-1]["type"], "done")
+            summary = telemetry.summary(USER.id)
+            self.assertEqual(summary["requests"], 1)
+            self.assertEqual(summary["tokens"], {"input": 23, "output": 7, "total": 30})
+            self.assertEqual(summary["failures"], 0)
+
     async def test_authenticated_flutter_audio_is_transcribed_and_persisted_as_text(self):
         store = FakeStore()
         captured_requests = []
