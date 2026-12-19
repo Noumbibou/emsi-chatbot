@@ -1,10 +1,15 @@
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:smart_app_william/models/chat_models.dart';
 import 'package:smart_app_william/screens/chat_page.dart';
+import 'package:smart_app_william/screens/home_page.dart';
 import 'package:smart_app_william/services/chat_api.dart';
 
 class FakeChatApi extends ChatApi {
+  final List<String> askedQuestions = [];
+
   final List<Conversation> conversations = [
     Conversation(
       id: 'conversation-new',
@@ -49,6 +54,18 @@ class FakeChatApi extends ChatApi {
       (conversation) => conversation.id == conversationId,
     );
   }
+
+  @override
+  Stream<ChatChunk> askStream(
+    String question, {
+    Uint8List? imageBytes,
+    Uint8List? audioBytes,
+    String audioMime = 'audio/wav',
+    String? sessionId,
+  }) async* {
+    askedQuestions.add(question);
+    yield const ChatChunk(token: 'Réponse du chatbot');
+  }
 }
 
 void main() {
@@ -68,6 +85,73 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byTooltip('Enregistrer un message vocal'), findsOneWidget);
+  });
+
+  testWidgets('la suggestion filières envoie sa question au chatbot', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1366, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final api = FakeChatApi();
+    const question = 'Quelles sont les filières disponibles à l’EMSI ?';
+    await tester.pumpWidget(
+      MaterialApp(
+        home: const HomePage(email: 'alice.test@emsi.ma'),
+        routes: {
+          '/chat': (context) {
+            final argument = ModalRoute.of(context)?.settings.arguments;
+            return ChatPage(
+              api: api,
+              initialQuestion: argument is String ? argument : null,
+            );
+          },
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Les filières disponibles'));
+    await tester.tap(find.text('Les filières disponibles'));
+    await tester.pumpAndSettle();
+
+    expect(api.askedQuestions, [question]);
+    expect(find.text(question), findsOneWidget);
+    expect(find.text('Réponse du chatbot'), findsOneWidget);
+  });
+
+  testWidgets('la suggestion programmes envoie sa question au chatbot', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1366, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final api = FakeChatApi();
+    const question =
+        'Quels sont les programmes de formation proposés à l’EMSI ?';
+    await tester.pumpWidget(
+      MaterialApp(
+        home: const HomePage(email: 'alice.test@emsi.ma'),
+        routes: {
+          '/chat': (context) {
+            final argument = ModalRoute.of(context)?.settings.arguments;
+            return ChatPage(
+              api: api,
+              initialQuestion: argument is String ? argument : null,
+            );
+          },
+        },
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Les programmes'));
+    await tester.tap(find.text('Les programmes'));
+    await tester.pumpAndSettle();
+
+    expect(api.askedQuestions, [question]);
+    expect(find.text(question), findsOneWidget);
+    expect(find.text('Réponse du chatbot'), findsOneWidget);
   });
 
   testWidgets('affiche l’historique latéral et ouvre une discussion', (

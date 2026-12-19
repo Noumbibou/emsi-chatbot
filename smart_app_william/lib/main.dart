@@ -94,7 +94,12 @@ class MyApp extends StatelessWidget {
           return HomePage(email: email is String ? email : '');
         },
         '/chat-intro': (context) => const ChatIntroPage(),
-        '/chat': (context) => const ChatPage(),
+        '/chat': (context) {
+          final question = ModalRoute.of(context)?.settings.arguments;
+          return ChatPage(
+            initialQuestion: question is String ? question : null,
+          );
+        },
       },
     );
   }

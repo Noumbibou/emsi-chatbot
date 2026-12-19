@@ -11,9 +11,10 @@ import '../models/chat_models.dart';
 import '../services/chat_api.dart';
 
 class ChatPage extends StatefulWidget {
-  const ChatPage({super.key, this.api});
+  const ChatPage({super.key, this.api, this.initialQuestion});
 
   final ChatApi? api;
+  final String? initialQuestion;
 
   @override
   State<ChatPage> createState() => _ChatPageState();
@@ -63,7 +64,20 @@ class _ChatPageState extends State<ChatPage> {
   @override
   void initState() {
     super.initState();
-    _initializeConversations();
+    unawaited(_initializeAndSendInitialQuestion());
+  }
+
+  Future<void> _initializeAndSendInitialQuestion() async {
+    await _initializeConversations();
+    final question = widget.initialQuestion?.trim();
+    if (!mounted ||
+        question == null ||
+        question.isEmpty ||
+        _activeConversation == null) {
+      return;
+    }
+    _controller.text = question;
+    await _send();
   }
 
   Future<void> _initializeConversations() async {
