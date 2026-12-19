@@ -1,3 +1,4 @@
+import base64
 import json
 import unittest
 from types import SimpleNamespace
@@ -90,6 +91,84 @@ class FailingGraph:
 
 
 class ChatStreamTests(unittest.IsolatedAsyncioTestCase):
+    async def test_authenticated_flutter_audio_is_transcribed_and_persisted_as_text(self):
+        store = FakeStore()
+        captured_requests = []
+
+        def build_fake_graph(req, artifacts):
+            captured_requests.append(req)
+            return EventGraph()
+
+        request = main.ChatRequest(
+            audio_base64=base64.b64encode(b"audio sample").decode("ascii"),
+            audio_mime="audio/wav",
+            session_id=SESSION_ID,
+        )
+        with (
+            patch.object(main, "llm_transcribe_audio", return_value="Question vocale"),
+            patch.object(main, "build_request_agent", side_effect=build_fake_graph),
+        ):
+            response = await main.chat_stream(request, rate_limit_request(), USER, store)
+            chunks = [chunk async for chunk in response.body_iterator]
+
+        events = [json.loads(chunk) for chunk in chunks]
+        self.assertEqual(
+            events[0], {"type": "transcript", "content": "Question vocale"}
+        )
+        self.assertEqual(store.messages[0]["content"], "Question vocale")
+        self.assertTrue(store.messages[0]["metadata"]["has_audio"])
+        self.assertIsNone(captured_requests[0].audio_base64)
+
+    async def test_internal_audio_chat_returns_transcript_then_agent_stream(self):
+        captured_requests = []
+
+        def build_fake_graph(req, artifacts):
+            captured_requests.append(req)
+            return EventGraph()
+
+        request = main.ChatRequest(
+            audio_base64=base64.b64encode(b"audio sample").decode("ascii"),
+            audio_mime="audio/wav",
+        )
+        with (
+            patch.object(
+                main,
+                "TELEGRAM_INTERNAL_TOKEN",
+                "a-long-internal-token-for-testing-123456",
+            ),
+            patch.object(main, "llm_transcribe_audio", return_value="Quelles filières ?"),
+            patch.object(main, "build_request_agent", side_effect=build_fake_graph),
+        ):
+            response = await main.telegram_chat_stream(
+                request,
+                rate_limit_request(),
+                telegram_token="a-long-internal-token-for-testing-123456",
+            )
+            chunks = [chunk async for chunk in response.body_iterator]
+
+        events = [json.loads(chunk) for chunk in chunks]
+        self.assertEqual(
+            events[0], {"type": "transcript", "content": "Quelles filières ?"}
+        )
+        self.assertEqual(captured_requests[0].question, "Quelles filières ?")
+        self.assertIsNone(captured_requests[0].audio_base64)
+        self.assertEqual(events[-1]["type"], "done")
+
+    async def test_internal_telegram_route_rejects_an_invalid_secret(self):
+        with patch.object(
+            main,
+            "TELEGRAM_INTERNAL_TOKEN",
+            "a-long-internal-token-for-testing-123456",
+        ):
+            with self.assertRaises(HTTPException) as raised:
+                await main.telegram_chat_stream(
+                    main.ChatRequest(question="test"),
+                    rate_limit_request(),
+                    telegram_token="wrong-secret",
+                )
+
+        self.assertEqual(raised.exception.status_code, 401)
+
     async def test_stream_adapts_graph_events_to_ndjson(self):
         store = FakeStore()
 
@@ -239,6 +318,62 @@ class ChatStreamTests(unittest.IsolatedAsyncioTestCase):
             tool_by_name["search_images_by_text"].invoke({"query": "campus"})
 
         self.assertEqual(search.call_args.args[0], req.question)
+
+    def test_named_image_search_rejects_unrelated_page_portraits(self):
+        matching = SimpleNamespace(
+            score=0.58,
+            payload={
+                "file": "p05_x695.jpg",
+                "context": "LE MOT DE MOHAMMED EL RHABI Directeur Général de l'EMSI",
+            },
+        )
+        unrelated = SimpleNamespace(
+            score=0.56,
+            payload={
+                "file": "p29_x322.jpg",
+                "context": "Alami LACHKAR DRH - Eaux Minérales d'Oulmes",
+            },
+        )
+
+        filtered = main.filter_image_captions(
+            "photo du directeur général Mohammed EL RHABI EMSI",
+            [unrelated, matching],
+        )
+
+        self.assertEqual([point.payload["file"] for point in filtered], ["p05_x695.jpg"])
+
+    def test_named_image_search_does_not_use_visual_only_candidates(self):
+        matching = SimpleNamespace(
+            score=0.58,
+            payload={"file": "p05_x695.jpg", "page": 5, "context": "Mohammed EL RHABI"},
+        )
+        visual_only = SimpleNamespace(
+            score=0.32,
+            payload={"file": "p29_x322.jpg", "page": 29, "context": ""},
+        )
+
+        with (
+            patch.object(main, "retrieve_image_captions", return_value=[matching]),
+            patch.object(
+                main, "retrieve_images", return_value=[visual_only]
+            ) as visual_search,
+        ):
+            ranked = main.retrieve_relevant_images(
+                "Montre-moi la photo du directeur de l'EMSI",
+                "Mohammed EL RHABI EMSI",
+            )
+
+        self.assertEqual([point.payload["file"] for _, point in ranked], ["p05_x695.jpg"])
+        visual_search.assert_not_called()
+
+    def test_generic_image_search_does_not_require_identity_terms(self):
+        points = [
+            SimpleNamespace(score=0.58, payload={"context": "Photo du campus Casa"})
+        ]
+
+        filtered = main.filter_image_captions("photo du campus Casa", points)
+
+        self.assertEqual(filtered, points)
 
     async def test_chat_cannot_access_another_users_conversation(self):
         store = FakeStore()

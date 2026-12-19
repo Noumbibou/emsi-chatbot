@@ -52,6 +52,24 @@ class FakeChatApi extends ChatApi {
 }
 
 void main() {
+  test('restaure le marqueur d’un message vocal transcrit', () {
+    final message = chatMessageFromJson({
+      'role': 'user',
+      'content': 'Question transcrite',
+      'metadata': {'has_audio': true},
+    });
+
+    expect(message.text, 'Question transcrite');
+    expect(message.hadAudio, isTrue);
+  });
+
+  testWidgets('affiche le contrôle d’enregistrement vocal', (tester) async {
+    await tester.pumpWidget(MaterialApp(home: ChatPage(api: FakeChatApi())));
+    await tester.pumpAndSettle();
+
+    expect(find.byTooltip('Enregistrer un message vocal'), findsOneWidget);
+  });
+
   testWidgets('affiche l’historique latéral et ouvre une discussion', (
     tester,
   ) async {

@@ -153,8 +153,8 @@ class AgentToolTests(unittest.TestCase):
                 f"brochure: {query}",
             ),
             image_text_search=lambda query: (
-                [{"file": "image.jpg", "context": query}],
-                f"image: {query}",
+                [{"file": "image.jpg", "page": 5, "context": query}],
+                f"image context: {query}",
             ),
             image_caption_search=lambda query: ([], ""),
             uploaded_image_match=lambda question: (f"matched: {question}", []),
@@ -172,10 +172,36 @@ class AgentToolTests(unittest.TestCase):
         )
 
         self.assertEqual(brochure_result, "brochure: filières")
-        self.assertEqual(image_result, "image: campus")
+        self.assertEqual(
+            image_result,
+            "Image trouvée dans la brochure EMSI (page 5). Texte associé : campus",
+        )
         self.assertEqual(upload_result, "matched: décris la photo")
         self.assertEqual(artifacts.sources[0]["page"], 9)
         self.assertEqual(artifacts.images[0]["file"], "image.jpg")
+
+    def test_image_tools_distinguish_empty_search_from_found_image(self):
+        tools = create_tools(
+            AgentArtifacts(),
+            brochure_search=lambda query: ([], ""),
+            image_text_search=lambda query: ([], ""),
+            image_caption_search=lambda query: (
+                [{"file": "image.jpg", "page": 5, "context": "Mohammed EL RHABI"}],
+                "",
+            ),
+        )
+        tool_by_name = {item.name: item for item in tools}
+
+        found = tool_by_name["search_images_by_caption"].invoke(
+            {"query": "Mohammed EL RHABI"}
+        )
+        missing = tool_by_name["search_images_by_text"].invoke(
+            {"query": "campus introuvable"}
+        )
+
+        self.assertIn("Image trouvée", found)
+        self.assertIn("page 5", found)
+        self.assertEqual(missing, "Aucune illustration pertinente trouvée.")
 
     def test_artifacts_respect_single_image_limit(self):
         artifacts = AgentArtifacts(max_images=1)

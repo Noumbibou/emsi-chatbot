@@ -1,7 +1,10 @@
+import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:record/record.dart';
 
 import '../config/api_config.dart';
 import '../models/chat_models.dart';
@@ -35,13 +38,25 @@ class _ChatPageState extends State<ChatPage> {
   bool _loading = false;
   bool _loadingConversations = true;
   bool _switchingConversation = false;
+  bool _recordingAudio = false;
   String? _conversationError;
   Uint8List? _selectedImageBytes;
+  AudioRecorder? _recorder;
+  StreamSubscription<Uint8List>? _audioSubscription;
+  BytesBuilder _recordedAudio = BytesBuilder(copy: false);
+  int _recordedAudioLength = 0;
+  bool _recordingTooLarge = false;
+
+  static const _maxAudioBytes = 10 * 1024 * 1024 - 44;
+  static const _audioSampleRate = 16000;
 
   @override
   void dispose() {
     _controller.dispose();
     _scroll.dispose();
+    unawaited(_audioSubscription?.cancel());
+    final recorder = _recorder;
+    if (recorder != null) unawaited(recorder.dispose());
     super.dispose();
   }
 
@@ -97,7 +112,7 @@ class _ChatPageState extends State<ChatPage> {
   }
 
   Future<void> _pickImage() async {
-    if (_loading) return;
+    if (_loading || _recordingAudio) return;
     final XFile? picked = await _picker.pickImage(source: ImageSource.gallery);
     if (picked == null) return;
     final bytes = await picked.readAsBytes();
@@ -105,13 +120,148 @@ class _ChatPageState extends State<ChatPage> {
     setState(() => _selectedImageBytes = bytes);
   }
 
-  Future<void> _send() async {
+  Future<void> _toggleAudioRecording() async {
+    if (_recordingAudio) {
+      await _finishAudioRecording();
+      return;
+    }
+    if (_loading || _switchingConversation || _selectedImageBytes != null) {
+      return;
+    }
+
+    try {
+      final recorder = _recorder ??= AudioRecorder();
+      if (!await recorder.hasPermission()) {
+        debugPrint('[audio] microphone permission denied or unavailable');
+        _showAudioError('Autorisez l’accès au microphone pour enregistrer.');
+        return;
+      }
+      _recordedAudio = BytesBuilder(copy: false);
+      _recordedAudioLength = 0;
+      _recordingTooLarge = false;
+      final stream = await recorder.startStream(
+        const RecordConfig(
+          encoder: AudioEncoder.pcm16bits,
+          sampleRate: _audioSampleRate,
+          numChannels: 1,
+        ),
+      );
+      _audioSubscription = stream.listen(
+        (chunk) {
+          if (_recordingTooLarge) return;
+          if (_recordedAudioLength + chunk.length > _maxAudioBytes) {
+            _recordingTooLarge = true;
+            unawaited(_stopRecordingAfterLimit());
+            return;
+          }
+          _recordedAudio.add(chunk);
+          _recordedAudioLength += chunk.length;
+        },
+        onError: (Object error, StackTrace stackTrace) {
+          debugPrint('[audio] stream failed: $error\n$stackTrace');
+          _showAudioError('L’enregistrement audio a échoué.');
+          unawaited(_stopRecordingAfterFailure());
+        },
+      );
+      if (mounted) setState(() => _recordingAudio = true);
+    } catch (error, stackTrace) {
+      debugPrint('[audio] microphone start failed: $error\n$stackTrace');
+      _showAudioError(
+        kDebugMode
+            ? 'Impossible de démarrer le microphone : $error'
+            : 'Impossible de démarrer le microphone.',
+      );
+    }
+  }
+
+  Future<void> _stopRecordingAfterLimit() async {
+    try {
+      await _recorder?.stop();
+      await _audioSubscription?.cancel();
+      _audioSubscription = null;
+    } catch (error, stackTrace) {
+      debugPrint(
+        '[audio] microphone stop after size limit failed: $error\n$stackTrace',
+      );
+      _showAudioError('Impossible d’arrêter le microphone.');
+    }
+    if (!mounted) return;
+    setState(() => _recordingAudio = false);
+    _showAudioError('L’audio dépasse la limite de 10 Mo.');
+  }
+
+  Future<void> _stopRecordingAfterFailure() async {
+    try {
+      await _recorder?.stop();
+      await _audioSubscription?.cancel();
+    } catch (error, stackTrace) {
+      debugPrint(
+        '[audio] microphone stop after stream failure failed: $error\n$stackTrace',
+      );
+      _showAudioError('Impossible d’arrêter le microphone.');
+    } finally {
+      _audioSubscription = null;
+      if (mounted) setState(() => _recordingAudio = false);
+    }
+  }
+
+  Future<void> _finishAudioRecording() async {
+    final recorder = _recorder;
+    if (recorder == null) return;
+    try {
+      await recorder.stop();
+      await _audioSubscription?.cancel();
+      _audioSubscription = null;
+      if (!mounted) return;
+      setState(() => _recordingAudio = false);
+      if (_recordingTooLarge) {
+        _showAudioError('L’audio dépasse la limite de 10 Mo.');
+        return;
+      }
+      final pcmBytes = _recordedAudio.takeBytes();
+      if (pcmBytes.isEmpty) {
+        _showAudioError('Aucune voix n’a été enregistrée.');
+        return;
+      }
+      await _send(audioBytes: _pcmAsWav(pcmBytes));
+    } catch (error, stackTrace) {
+      if (mounted) setState(() => _recordingAudio = false);
+      debugPrint('[audio] recording finish failed: $error\n$stackTrace');
+      _showAudioError('Impossible de terminer l’enregistrement.');
+    }
+  }
+
+  Uint8List _pcmAsWav(Uint8List pcmBytes) {
+    final header = ByteData(44)
+      ..setUint32(0, 0x46464952, Endian.little)
+      ..setUint32(4, 36 + pcmBytes.length, Endian.little)
+      ..setUint32(8, 0x45564157, Endian.little)
+      ..setUint32(12, 0x20746d66, Endian.little)
+      ..setUint32(16, 16, Endian.little)
+      ..setUint16(20, 1, Endian.little)
+      ..setUint16(22, 1, Endian.little)
+      ..setUint32(24, _audioSampleRate, Endian.little)
+      ..setUint32(28, _audioSampleRate * 2, Endian.little)
+      ..setUint16(32, 2, Endian.little)
+      ..setUint16(34, 16, Endian.little)
+      ..setUint32(36, 0x61746164, Endian.little)
+      ..setUint32(40, pcmBytes.length, Endian.little);
+    return Uint8List.fromList([...header.buffer.asUint8List(), ...pcmBytes]);
+  }
+
+  void _showAudioError(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  Future<void> _send({Uint8List? audioBytes}) async {
     final question = _controller.text.trim();
     final imageToSend = _selectedImageBytes;
 
-    // On autorise l'envoi si on a du texte OU une image
-    if ((question.isEmpty && imageToSend == null) ||
+    if ((question.isEmpty && imageToSend == null && audioBytes == null) ||
         _loading ||
+        _recordingAudio ||
         _switchingConversation ||
         _activeConversation == null) {
       return;
@@ -119,17 +269,19 @@ class _ChatPageState extends State<ChatPage> {
 
     final displayQuestion = question.isNotEmpty
         ? question
+        : audioBytes != null
+        ? 'Transcription du message vocal en cours…'
         : 'Analyse cette image par rapport à la brochure EMSI.';
 
     final reply = ChatMessage(text: '', isUser: false);
+    final userMessage = ChatMessage(
+      text: displayQuestion,
+      isUser: true,
+      userImageBytes: imageToSend,
+      hadAudio: audioBytes != null,
+    );
     setState(() {
-      _messages.add(
-        ChatMessage(
-          text: displayQuestion,
-          isUser: true,
-          userImageBytes: imageToSend,
-        ),
-      );
+      _messages.add(userMessage);
       _messages.add(reply);
       _loading = true;
       _selectedImageBytes = null;
@@ -141,11 +293,18 @@ class _ChatPageState extends State<ChatPage> {
       await for (final chunk in _api.askStream(
         question,
         imageBytes: imageToSend,
+        audioBytes: audioBytes,
+        audioMime: 'audio/wav',
         sessionId: _activeConversation!.id,
       )) {
         if (!mounted) return;
         setState(() {
           if (chunk.step != null) reply.step = chunk.step;
+          if (chunk.transcript != null) {
+            userMessage.text = question.isEmpty
+                ? chunk.transcript!
+                : '$question\n\n${chunk.transcript}';
+          }
           if (chunk.token != null) {
             reply.text += chunk.token!;
             reply.step = null;
@@ -192,6 +351,12 @@ class _ChatPageState extends State<ChatPage> {
   }
 
   Future<void> _newConversation() async {
+    if (_recordingAudio) {
+      _showAudioError(
+        'Terminez l’enregistrement avant de changer de discussion.',
+      );
+      return;
+    }
     try {
       final conversation = await _api.createConversation();
       if (!mounted) return;
@@ -216,7 +381,7 @@ class _ChatPageState extends State<ChatPage> {
     Conversation conversation, {
     bool closeDrawer = true,
   }) async {
-    if (_loading || _switchingConversation) return;
+    if (_loading || _recordingAudio || _switchingConversation) return;
     setState(() => _switchingConversation = true);
     try {
       final messages = await _api.loadMessages(conversation.id);
@@ -242,6 +407,12 @@ class _ChatPageState extends State<ChatPage> {
   }
 
   Future<void> _deleteConversation(Conversation conversation) async {
+    if (_recordingAudio) {
+      _showAudioError(
+        'Terminez l’enregistrement avant de changer de discussion.',
+      );
+      return;
+    }
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -572,6 +743,7 @@ class _ChatPageState extends State<ChatPage> {
                   tooltip: 'Choisir une image',
                   onPressed:
                       _loading ||
+                          _recordingAudio ||
                           _switchingConversation ||
                           _loadingConversations ||
                           _activeConversation == null
@@ -579,6 +751,27 @@ class _ChatPageState extends State<ChatPage> {
                       : _pickImage,
                   color: const Color(0xFF71818D),
                   icon: const Icon(Icons.attach_file_rounded),
+                ),
+                IconButton(
+                  tooltip: _recordingAudio
+                      ? 'Arrêter et envoyer'
+                      : 'Enregistrer un message vocal',
+                  onPressed:
+                      _loading ||
+                          _switchingConversation ||
+                          _loadingConversations ||
+                          _activeConversation == null ||
+                          (_selectedImageBytes != null && !_recordingAudio)
+                      ? null
+                      : _toggleAudioRecording,
+                  color: _recordingAudio
+                      ? const Color(0xFFD63838)
+                      : const Color(0xFF71818D),
+                  icon: Icon(
+                    _recordingAudio
+                        ? Icons.stop_circle_rounded
+                        : Icons.mic_none,
+                  ),
                 ),
                 Expanded(
                   child: Container(
@@ -591,6 +784,7 @@ class _ChatPageState extends State<ChatPage> {
                       controller: _controller,
                       enabled:
                           !_loading &&
+                          !_recordingAudio &&
                           !_switchingConversation &&
                           !_loadingConversations &&
                           _activeConversation != null,
@@ -598,8 +792,10 @@ class _ChatPageState extends State<ChatPage> {
                       maxLines: 4,
                       textInputAction: TextInputAction.send,
                       onSubmitted: (_) => _send(),
-                      decoration: const InputDecoration(
-                        hintText: 'Posez votre question…',
+                      decoration: InputDecoration(
+                        hintText: _recordingAudio
+                            ? 'Enregistrement… touchez arrêter pour envoyer'
+                            : 'Posez votre question…',
                         filled: false,
                         border: InputBorder.none,
                         enabledBorder: InputBorder.none,
@@ -619,6 +815,7 @@ class _ChatPageState extends State<ChatPage> {
                   child: IconButton.filled(
                     onPressed:
                         _loading ||
+                            _recordingAudio ||
                             _switchingConversation ||
                             _loadingConversations ||
                             _activeConversation == null
@@ -707,6 +904,19 @@ class _MessageBubble extends StatelessWidget {
                         height: 160,
                         fit: BoxFit.cover,
                       ),
+                    ),
+                    const SizedBox(height: 8),
+                  ] else if (message.hadAudio) ...[
+                    const Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.mic_none, size: 16),
+                        SizedBox(width: 6),
+                        Text(
+                          'Message vocal transcrit',
+                          style: TextStyle(fontSize: 12),
+                        ),
+                      ],
                     ),
                     const SizedBox(height: 8),
                   ] else if (message.hadImage) ...[

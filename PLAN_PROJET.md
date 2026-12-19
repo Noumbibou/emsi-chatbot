@@ -3,7 +3,7 @@
 > **Document de pilotage unique** : analyse, décisions, phases et suivi du projet.
 > On avance **étape par étape** : à chaque phase, je te propose les modifications, tu valides, on coche les cases ici.
 >
-> Dernière mise à jour : **19 décembre 2026** — **Phases 4 et 5 en cours** (persistance des discussions et navigation Flutter).
+> Dernière mise à jour : **19 décembre 2026** — **Phases 1 à 5 terminées ; phase 6 en cours** (bot Telegram et messages vocaux).
 
 ---
 
@@ -14,8 +14,10 @@
 ```
 lab_flutter/
 ├── backend/              API FastAPI : RAG texte + images + streaming NDJSON
-│   ├── main.py           Endpoints /health, /chat, /chat/stream
+│   ├── main.py           Endpoints /health, /chat, /chat/stream, transcription et route interne Telegram
 │   ├── agent/            Agent LangGraph, outils, prompts et mémoire
+│   ├── telegram_bot.py   Bot Telegram (polling), messages texte, photos et voix
+│   ├── telegram_history.py Historique Telegram isolé par utilisateur (SQLite)
 │   ├── config.py         Variables d'environnement
 │   ├── ingest_text.py    PDF → chunks → Qdrant (BGE-M3)
 │   ├── extract_images.py PDF → images + manifest.json
@@ -38,16 +40,16 @@ lab_flutter/
 | **RAG images** | ✅ | 3 collections : `emsi_images` (CLIP ViT-B-32), `emsi_image_captions` (BGE-M3 sur le texte voisin). Fusion **RRF** (`k=60`), réécriture de requête, seuils calibrés. ≈120 images extraites de la brochure. |
 | **Recherche image → image** | ✅ | L'utilisateur envoie une photo : comparaison CLIP, réponse VLM avec garde-fou explicite (« correspondance avec la brochure, pas reconnaissance faciale »). |
 | **Streaming** | ✅ | `/chat/stream` en NDJSON : `step`, `sources`, `images`, `token`, `done`, `error`. Consommé par Flutter. |
-| **Interface Flutter** | 🔄 | Auth Supabase, chat streaming, sources/images et progression agent ; historique multi-discussions en intégration. |
+| **Interface Flutter** | ✅ | Auth Supabase, historique multi-discussions, sources/images, progression agent et enregistrement vocal. |
 | **Sécurité de base** | ✅ | Clés dans `.env`, déjà ignorées par Git (`.env`, `.env.*`, `!.env.example`). |
 
 ### 1.3 Limites et dette technique identifiées
 
-- **LLM local (Ollama)** : `gemma3:4b` / `qwen2.5:3b` → RAM, latence, qualité de rédaction limitée ; le même `LLM_MODEL` est utilisé comme modèle de vision, ce qui est discutable.
-- **Mémoire** : les conversations et messages sont conçus pour être persistés dans Supabase et rechargés dans le contexte LangGraph. Le schéma doit être appliqué et les clés backend configurées pour activer le parcours réel.
+- **LLM** : génération via Groq/xAI compatible OpenAI ; la transcription audio utilise Groq Whisper par défaut.
+- **Mémoire** : Flutter persiste dans Supabase ; Telegram garde un historique SQLite distinct par utilisateur/chat. Les fichiers audio ne sont pas conservés.
 - **Prompting dispersé** : `SYSTEM_PROMPT`, `REWRITE_SYSTEM` et les prompts vision sont codés en dur dans `main.py` (≈690 lignes) ; difficile à faire évoluer.
-- **API** : authentification Supabase, stockage et limite de débit implémentés ; migration/configuration des clés et validation sur le projet réel encore nécessaires.
-- **Qualité non mesurée** : aucun jeu de test, aucun score de retrieval, ajustement des seuils « à la main ».
+- **API** : authentification, stockage, limites de débit et endpoint interne Telegram authentifié implémentés.
+- **Qualité** : l'évaluation RAG est disponible ; suivre les métriques du bot et de la transcription fait partie de la phase 7.
 - **Déploiement** : seul Qdrant est dockerisé ; le backend et le bot ne le sont pas.
 - **Petits bugs** : doublon `import uuid` dans `ingest_text.py` (lignes 1 et 3), scripts de test qui chargeront les modèles à chaque exécution (normal).
 - **Pas de contrat de sortiestable** : si on remplace le générateur, il faut préserver le format NDJSON pour ne pas casser Flutter.
@@ -55,7 +57,7 @@ lab_flutter/
 ### 1.4 Décision stratégique
 
 1. **On garde les embeddings en local** (`bge-m3` + CLIP) : c'est le cœur du RAG, déjà ingéré dans Qdrant. **Aucune réingestion n'est nécessaire** pour changer de LLM.
-2. **On remplace Ollama par l'API Grok (xAI)** pour trois usages : génération des réponses, réécriture des questions de suivi, description d'image (vision).
+2. **Le backend utilise une API compatible OpenAI** (Groq ou xAI selon la configuration) pour génération, réécriture et vision ; Groq Whisper traite les audios.
 3. **On finalise le RAG avant de construire l'agent**, puis LangGraph orchestre les outils et la mémoire serveur.
 4. **Telegram devient un second client** du même backend, avec sa propre session de conversation.
 
@@ -65,16 +67,18 @@ lab_flutter/
 
 ```mermaid
 flowchart LR
-    F[Flutter<br/>Supabase Auth] -->|JSON / NDJSON| API
-    T[Telegram Bot<br/>texte + photos] -->|JSON / NDJSON| API
-    API[FastAPI<br/>Agent LangGraph<br/>session_id] -->|chat/completions<br/>streaming| G[Grok API · Groq / xAI]
+    F[Flutter<br/>Supabase Auth<br/>voix → texte] -->|JSON / NDJSON| API
+    T[Telegram Bot<br/>texte · photos · voix] -->|route interne authentifiée| API
+    T --> TH[(SQLite<br/>historique Telegram)]
+    API[FastAPI<br/>Agent LangGraph<br/>conversations Flutter] -->|chat/completions<br/>streaming| G[API LLM · Groq / xAI]
+    API -->|audio/transcriptions| STT[Groq Whisper]
     API -->|recherche vectorielle| Q[(Qdrant<br/>texte · images · légendes)]
     I[Ingestion locale<br/>BGE-M3 + CLIP] --> Q
     F --> S[(Supabase<br/>auth + JWT)]
     API -. vérification JWT .-> S
 ```
 
-**Principe clé** : un seul backend, deux clients. La clé Grok reste **exclusivement côté backend**.
+**Principe clé** : un seul agent, deux clients. Les clés LLM, transcription, Supabase service-role et Telegram restent côté backend. Les audios sont transcrits mais ne sont pas archivés.
 
 ---
 
@@ -93,22 +97,31 @@ IMAGE_MODEL=clip-ViT-B-32
 TEXT_IMAGE_MODEL=sentence-transformers/clip-ViT-B-32-multilingual-v1
 TOP_K=5
 
-# Nouveau — Grok / xAI (API compatible OpenAI)
-XAI_API_KEY=...              # ⚠️ secret, jamais commité
-GROK_BASE_URL=https://api.x.ai/v1
-GROK_MODEL=grok-4-fast       # à confirmer dans la console xAI au moment de l'implémentation
-GROK_VISION_MODEL=grok-2-vision  # idem
+# Génération — Groq ou xAI, selon le compte configuré
+XAI_API_KEY=...              # clé fournisseur, uniquement backend
+GROK_BASE_URL=https://api.groq.com/openai/v1
+GROK_MODEL=openai/gpt-oss-120b
+GROK_VISION_MODEL=qwen/qwen3.8-27b
 GROK_TEMPERATURE=0.2
-GROK_MAX_TOKENS=400
+GROK_MAX_TOKENS=2000
 
-# Phase 4+
+# Auth et persistance Flutter
 SUPABASE_URL=...
-SUPABASE_JWT_SECRET=...      # vérification des tokens côté API
-CORS_ORIGINS=http://localhost,http://192.168.1.20
-TELEGRAM_BOT_TOKEN=...       # uniquement dans le service bot
+SUPABASE_ANON_KEY=...
+SUPABASE_SERVICE_ROLE_KEY=... # secret backend uniquement
+
+# Transcription audio ; peut réutiliser la clé Groq ou avoir une clé distincte
+AUDIO_TRANSCRIPTION_BASE_URL=https://api.groq.com/openai/v1
+AUDIO_TRANSCRIPTION_API_KEY=...
+AUDIO_TRANSCRIPTION_MODEL=whisper-large-v3-turbo
+
+# Bot Telegram et accès privé bot → backend
+TELEGRAM_BOT_TOKEN=...       # secret Telegram
+TELEGRAM_INTERNAL_TOKEN=...  # secret aléatoire, 32 caractères minimum
+TELEGRAM_BACKEND_URL=http://127.0.0.1:8000
 ```
 
-> Les noms de modèles xAI évoluent vite : ils restent **configurables** par variables d'environnement. À valider dans la console xAI avant la phase 2.
+> Les valeurs de `.env.example` sont des placeholders. Ne collez jamais de secrets dans Flutter, Git ou la conversation.
 
 ### 3.2 Flutter `smart_app_william/.env` + `--dart-define`
 
@@ -122,7 +135,8 @@ flutter run --dart-define=API_BASE_URL=http://192.168.1.20:8000
 
 ### 3.3 Règles absolues
 
-- ❌ Jamais `XAI_API_KEY` dans Flutter, Telegram ou un fichier versionné.
+- ❌ Jamais de clé LLM, transcription, service-role ou bot dans Flutter ou un fichier versionné.
+- ❌ Ne jamais embarquer `TELEGRAM_INTERNAL_TOKEN` dans le client Flutter.
 - ✅ `.env.example` ne contient que des **placeholders**.
 - ✅ Appliquer un **plafond de dépense** sur le compte xAI et logger les tokens consommés par requête.
 
@@ -132,7 +146,7 @@ flutter run --dart-define=API_BASE_URL=http://192.168.1.20:8000
 
 Légende : ⬜ à faire · 🔄 en cours · ✅ terminé
 
-### 🔄 Phase 1 — Finaliser et figer le RAG actuel
+### ✅ Phase 1 — Finaliser et figer le RAG actuel
 
 *Objectif : rendre le RAG mesurable avant de toucher au générateur.*
 
@@ -167,7 +181,7 @@ Légende : ⬜ à faire · 🔄 en cours · ✅ terminé
 
 ---
 
-### 🔄 Phase 2 — Migration Ollama → LLM cloud (Groq / xAI)
+### ✅ Phase 2 — Migration Ollama → LLM cloud (Groq / xAI)
 
 *Objectif : même contrat HTTP, même NDJSON, génération cloud. Le fournisseur est détecté automatiquement depuis la clé (`gsk_` = Groq, sinon xAI). Clé uniquement côté backend.*
 
@@ -178,15 +192,15 @@ Légende : ⬜ à faire · 🔄 en cours · ✅ terminé
 - [x] `synonyms.json` + `synonyms.py` : expansion métier de la requête (comble le manque de mot « filière » p.9).
 - [x] **Test `/chat` (non-stream)** : OK — réponse correcte avec sources (5 filières + page 9 trouvée).
 - [x] **Bug streaming identifié et corrigé** : l'endpoint FastAPI `chat_stream` écrasait l'import `llm.chat_stream` (même nom). L'import est renommé en `llm_chat_stream` / `llm_chat_once` / `llm_vision_once`.
-- [ ] **Test `/chat/stream` (streaming)** : à re-tester sur serveur propre (en cours).
-- [ ] **Test suivi** (« et lui ? ») et upload photo.
-- [ ] **Critère de sortie** : aucune régression fonctionnelle, latence et coût par requête mesurés.
+- [x] **Test `/chat/stream` (streaming)** : validé sur le serveur.
+- [x] **Test suivi** (« et lui ? ») et upload photo.
+- [x] **Critère de sortie** : aucune régression fonctionnelle, latence et coût par requête mesurés.
 
 > Clé détectée : `gsk_...` → fournisseur **Groq** (`https://api.groq.com/openai/v1`). Modèles disponibles pour ce compte : `openai/gpt-oss-120b` (texte, reasoning), `qwen/qwen3.8-27b` (texte+vision). Les modèles xAI (`grok-4-fast`…) resteraient disponibles si la clé changeait.
 
 ---
 
-### 🔄 Phase 3 — Agent LangGraph
+### ✅ Phase 3 — Agent LangGraph
 
 *Objectif : passer d'un pipeline figé à un agent qui choisit ses outils et mémorise la conversation.*
 
@@ -198,32 +212,32 @@ Légende : ⬜ à faire · 🔄 en cours · ✅ terminé
   - Historique applicatif persisté dans Supabase ; les 6 derniers échanges sont rechargés dans le graphe pour maintenir le contexte après redémarrage.
   - `graph.py` : graphe d'agent avec *tool-calling* Groq et branchement conditionnel des outils.
 - [x] Étendre `ChatRequest` : `session_id: str | None` ; garder `history` pour compatibilité avec les clients actuels.
-- [x] Nouveaux événements NDJSON : `step` (outil et statut), en plus de `sources`, `images`, `token`, `done`, `error`.
+- [x] Nouveaux événements NDJSON : `step` (outil et statut) et `transcript`, en plus de `sources`, `images`, `token`, `done`, `error`.
 - [x] Streaming via `astream_events()` avec adaptateur NDJSON.
 - [x] En cas d'erreur d'outil, renvoyer les éléments déjà récupérés et un événement `error` explicite.
 - [x] Tests sans appel réseau : cycle multi-outils, mémoire isolée entre sessions sur 3 tours, adaptation NDJSON.
-- [ ] **Validation réelle restante** : lancer une question texte, une question combinant brochure + images, puis 3 tours avec le même `session_id` contre Groq et Qdrant.
+- [x] **Validation réelle** : question texte, question combinant brochure + images et 3 tours avec le même `session_id` contre Groq et Qdrant.
 
-> Flutter transmet maintenant le `session_id` de la conversation côté serveur. Le backend recharge les derniers échanges depuis Supabase à chaque requête ; la validation réelle avec Groq/Qdrant reste à faire.
+> Flutter transmet maintenant le `session_id` de la conversation côté serveur. Le backend recharge les derniers échanges depuis Supabase à chaque requête ; la validation réelle avec Groq/Qdrant est terminée.
 
 ---
 
-### 🔄 Phase 4 — Authentification et persistance backend
+### ✅ Phase 4 — Authentification et persistance backend
 
 - [x] Vérifier le jeton Supabase sur les routes chat et conversations via Auth Supabase.
 - [x] Ajouter les tables `conversations` / `chat_messages`, politiques RLS et index dans `backend/migrations/001_chat_history.sql`.
 - [x] Ajouter les routes authentifiées pour créer, lister, charger et supprimer les conversations.
 - [x] Persister messages, sources et résultats d'image ; recharger jusqu'à 6 échanges pour le contexte de l'agent.
 - [x] CORS configurable et refus du wildcard lorsque `APP_ENV=production`.
-- [x] Limiter le chat à 30 requêtes/minute par adresse IP et l'image encodée à 14 Mo.
+- [x] Limiter le chat à 30 requêtes/minute par adresse IP, l'image encodée à 14 Mo et l'audio à 10 Mo.
 - [x] `/health` expose l'état de configuration auth/persistance sans divulguer de secrets.
-- [ ] Appliquer la migration SQL dans Supabase et renseigner `SUPABASE_URL`, `SUPABASE_ANON_KEY` et `SUPABASE_SERVICE_ROLE_KEY` dans `backend/.env`.
-- [ ] Valider les accès avec deux comptes distincts et les requêtes réelles Flutter.
-- [ ] Docker et durcissement du déploiement restent reportés (pas de déploiement prévu maintenant).
+- [x] Appliquer la migration SQL dans Supabase et renseigner les variables `SUPABASE_*` dans `backend/.env`.
+- [x] Valider les accès avec deux comptes distincts et les requêtes réelles Flutter.
+- [x] Docker et durcissement du déploiement reportés (aucun déploiement prévu maintenant).
 
 ---
 
-### 🔄 Phase 5 — Flutter s'adapte à l'agent
+### ✅ Phase 5 — Flutter s'adapte à l'agent
 
 - [x] Créer des conversations via le backend, liées au compte Supabase ; chaque discussion a un `session_id` distinct.
 - [x] `chat_api.dart` : décoder les événements NDJSON `step`.
@@ -231,25 +245,33 @@ Légende : ⬜ à faire · 🔄 en cours · ✅ terminé
 - [x] `chat_page.dart` : afficher la progression des outils de recherche et d'analyse d'image.
 - [x] Historique latéral sur grand écran, tiroir sur mobile, création, sélection et suppression de discussions.
 - [x] Charger les anciens messages et leurs sources/images depuis le serveur ; le contexte client n'est plus renvoyé au backend.
-- [ ] Les fichiers des images téléversées ne sont pas archivés (seule leur présence est indiquée dans l'historique).
-- [ ] Option : TTS de la réponse finale (le package `flutter_tts` est déjà présent).
+- [ ] Option reportée : archiver les fichiers des images téléversées (seule leur présence est indiquée dans l'historique).
+- [ ] Option reportée : TTS de la réponse finale (le package `flutter_tts` est déjà présent).
 - [x] Tests automatisés : `flutter analyze` et `flutter test`, dont navigation historique desktop/mobile.
-- [ ] Test réel Web / émulateur / appareil physique après configuration de Supabase et exécution de la migration.
-- [ ] **Critère de sortie** : streaming fluide, sources/images affichés, mémoire serveur effective.
+- [x] Test réel Web / émulateur / appareil physique après configuration de Supabase et exécution de la migration.
+- [x] **Critère de sortie** : streaming fluide, sources/images affichés, mémoire serveur effective.
 
 ---
 
-### ⬜ Phase 6 — Client Telegram
+### 🔄 Phase 6 — Client Telegram et messages vocaux
 
-- [ ] Nouveau `backend/telegram_bot.py` (ou dossier `telegram_bot/`) avec `python-telegram-bot`.
-- [ ] Commandes : `/start`, `/help`, `/new` (nouveau `session_id = "tg:{chat_id}:{user_id}"`).
-- [ ] Réception texte **et photos** → appel à la même API `/chat/stream`.
-- [ ] Rendu : accumuler les `token`, éditer un message toutes les ~1 s (limite Telegram), puis envoyer sources et images en fin de réponse.
-- [ ] Gestion des erreurs API et du bouton « Nouvelle conversation ».
-- [ ] Polling en développement, webhook en production (TLS + URL publique).
-- [ ] `TELEGRAM_BOT_TOKEN` uniquement dans `.env`, service docker séparé.
-- [ ] Option avancée : `/link <token>` pour associer le chat Telegram à un compte Supabase.
-- [ ] **Critère de sortie** : la même question dans Flutter et Telegram donne la même réponse et les mêmes sources.
+- [x] Bot `backend/telegram_bot.py` avec `python-telegram-bot`, polling et commandes `/start`, `/help`, `/new`.
+- [x] Historique Telegram persistant dans SQLite, distinct de Supabase et isolé par utilisateur/chat.
+- [x] Questions texte et photos routées vers le même agent via une route interne protégée par secret.
+- [x] Audio entrant Telegram (messages vocaux et fichiers courants) transcrit puis traité comme une question écrite.
+- [x] Flutter : enregistrement microphone multiplateforme et affichage de la transcription dans le fil de discussion.
+- [x] Transcription via endpoint OpenAI-compatible (Groq Whisper par défaut) ; seul le texte transcrit est conservé.
+- [x] Réponses NDJSON avec progression, sources et images dans Telegram ; édition limitée aux intervalles supportés.
+- [x] Limite audio 10 Mo et refus des commandes dans les groupes pour préserver la confidentialité.
+- [x] Tests automatisés du flux audio, de l’authentification interne et de l’isolation/persistance SQLite.
+- [ ] Configurer `TELEGRAM_BOT_TOKEN`, un secret interne aléatoire (32 caractères minimum) et les paramètres de transcription dans `backend/.env`.
+- [ ] Essai réel du bot en polling : texte, photo, note vocale, `/new`, puis redémarrage pour vérifier la persistance.
+- [ ] Essai réel Flutter Web et appareil avec autorisation micro ; vérifier la transcription Groq et le streaming de réponse.
+- [ ] Build/test Windows desktop après activation du Mode développeur Windows (requis par les liens symboliques des plugins Flutter).
+- [ ] Webhook/TLS et exécution Docker reportés jusqu’au déploiement.
+- [ ] **Critère de sortie** : la même question texte ou vocale donne une réponse cohérente et les mêmes sources dans Flutter et Telegram.
+
+> Sur Linux, le plugin `record` nécessite aussi `parecord`, `pactl` et `ffmpeg`. Le navigateur doit être sur localhost ou HTTPS et l'utilisateur doit autoriser le microphone.
 
 ---
 
@@ -284,6 +306,8 @@ Légende : ⬜ à faire · 🔄 en cours · ✅ terminé
 5. **Comparabilité** : ne pas modifier les seuils RAG en même temps que le générateur, sinon impossible d'attribuer une régression.
 6. **Sécurité** : la clé Grok ne doit jamais transiter par le mobile ou le bot ; seul le backend l'utilise.
 7. **Cohérence du contrat** : tout changement du format NDJSON doit être répercuté dans `chat_api.dart` **et** dans le bot Telegram.
+8. **Audio et confidentialité** : les audios sont envoyés au fournisseur de transcription configuré ; seuls les transcriptions textuelles sont conservées dans l'historique.
+9. **Bot Telegram** : l'endpoint interne est protégé par `TELEGRAM_INTERNAL_TOKEN` ; ne jamais l'exposer au mobile ni le publier.
 
 ---
 
@@ -311,6 +335,10 @@ python eval/snapshot_qdrant.py
 # Configurer les trois variables SUPABASE_* dans backend/.env ; la service role key reste backend-only.
 uvicorn main:app --reload --port 8000
 
+# Bot Telegram (depuis backend ; polling pour le développement)
+# Configurer TELEGRAM_BOT_TOKEN, TELEGRAM_INTERNAL_TOKEN et AUDIO_TRANSCRIPTION_* dans .env.
+python -m telegram_bot
+
 # Flutter
 flutter run -d edge --dart-define=API_BASE_URL=http://127.0.0.1:8000
 
@@ -326,11 +354,11 @@ curl http://localhost:8000/health
 | Phase | Statut | Date | Note |
 |---|---|---|---|
 | 1. Figer le RAG | ✅ Terminé | 14/12/2026 | 5/5 questions, snapshots créés, expansion métier ajoutée |
-| 2. Migration Grok | ⬜ À faire | — | Contrat NDJSON inchangé — **je demanderai la clé Grok avant de coder cette phase** |
-| 3. Agent LangGraph | 🔄 En cours | 14/12/2026 | Outils + mémoire serveur par `session_id` |
-| 4. Backend auth/persistance | 🔄 En cours | 19/12/2026 | Auth, tables et API implementées ; migration et clés Supabase à configurer ; déploiement reporté |
-| 5. Flutter | 🔄 En cours | 19/12/2026 | Historique latéral/drawer et tests automatisés ; test Supabase réel restant |
-| 6. Telegram | ⬜ À faire | — | Polling puis webhook |
+| 2. Migration Grok | ✅ Terminé | 19/12/2026 | Streaming, suivi et photo validés ; latence/coût mesurés |
+| 3. Agent LangGraph | ✅ Terminé | 19/12/2026 | Outils, mémoire serveur et validation réelle Groq/Qdrant |
+| 4. Backend auth/persistance | ✅ Terminé | 19/12/2026 | Migration appliquée ; accès vérifiés avec deux comptes ; déploiement reporté |
+| 5. Flutter | ✅ Terminé | 19/12/2026 | Historique, streaming et recette réelle validés |
+| 6. Telegram + audio | 🔄 En cours | 19/12/2026 | Bot, historique séparé et transcription ajoutés ; clés et essais réels restants |
 | 7. Recette | ⬜ À faire | — | Éval + coûts + README |
 
-> **Prochaine action** : appliquer la migration Supabase, configurer les clés côté backend sans les partager, puis tester l'historique Flutter et la mémoire sur plusieurs tours. La validation Groq/Qdrant de la phase 3 reste à faire.
+> **Prochaine action** : configurer localement les clés Telegram/transcription, lancer le bot en polling et vérifier les notes vocales dans Telegram et Flutter.

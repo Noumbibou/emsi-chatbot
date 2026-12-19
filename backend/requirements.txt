@@ -16,3 +16,4 @@ langgraph
 pillow
 numpy
 pyflakes
+python-telegram-bot>=22,<23

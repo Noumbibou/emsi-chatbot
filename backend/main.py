@@ -1,6 +1,8 @@
 import base64
+import binascii
 import asyncio
 import gc
+import hmac
 import io
 import json
 import re
@@ -13,16 +15,18 @@ from typing import Literal
 from uuid import UUID
 
 from langchain_core.messages import AIMessage, HumanMessage
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from openai import APIError
 
 from llm import chat_once as llm_chat_once
+from llm import transcribe_audio as llm_transcribe_audio
 from llm import vision_once as llm_vision_once
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from qdrant_client import QdrantClient
 from sentence_transformers import SentenceTransformer
 from slowapi import Limiter, _rate_limit_exceeded_handler
@@ -55,6 +59,7 @@ from config import (
     SUPABASE_ANON_KEY,
     SUPABASE_SERVICE_ROLE_KEY,
     SUPABASE_URL,
+    TELEGRAM_INTERNAL_TOKEN,
     TEXT_IMAGE_MODEL,
     TOP_K,
     XAI_API_KEY,
@@ -91,6 +96,9 @@ PLURAL_VISUAL = re.compile(
 )
 
 MAX_HISTORY_MESSAGES = 4  # les 2 derniers échanges
+MAX_AUDIO_BYTES = 10 * 1024 * 1024
+MAX_AUDIO_BASE64_CHARS = 14_000_000
+MIN_TELEGRAM_TOKEN_LENGTH = 32
 
 # Réécriture des questions de suivi en questions autonomes (un appel court au modèle).
 # Mettre GROK_REWRITE=false dans .env pour désactiver : plus rapide, mais les
@@ -105,6 +113,36 @@ CAPTION_STRONG = 0.55  # légende très proche de la question (ex. nom + titre)
 CAPTION_MARGIN = 0.02  # écart minimal avec la légende suivante pour trancher seule
 RRF_K = 60
 CLIP_ONLY_MIN_SCORE = 0.27
+IMAGE_QUERY_STOPWORDS = {
+    "affiche",
+    "afficher",
+    "affichez",
+    "de",
+    "des",
+    "directeur",
+    "directrice",
+    "du",
+    "ecole",
+    "école",
+    "emsi",
+    "general",
+    "général",
+    "image",
+    "images",
+    "illustration",
+    "illustrations",
+    "la",
+    "le",
+    "les",
+    "logo",
+    "logos",
+    "montre",
+    "montrez",
+    "moi",
+    "photo",
+    "photos",
+    "voir",
+}
 
 state = {}
 model_lock = RLock()
@@ -161,19 +199,42 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
 
 class HistoryMessage(BaseModel):
     role: Literal["user", "assistant"]
-    content: str = Field(max_length=2000)
+    content: str = Field(max_length=5000)
 
 
 class ChatRequest(BaseModel):
-    question: str = Field(min_length=1, max_length=1000)
+    question: str = Field(default="", max_length=5000)
     history: list[HistoryMessage] = Field(default_factory=list, max_length=20)
     image_base64: str | None = Field(default=None, max_length=14_000_000)
+    audio_base64: str | None = Field(
+        default=None, max_length=MAX_AUDIO_BASE64_CHARS
+    )
+    audio_mime: Literal[
+        "audio/ogg",
+        "audio/webm",
+        "audio/mp4",
+        "audio/mpeg",
+        "audio/wav",
+        "audio/x-wav",
+        "audio/flac",
+        "audio/aac",
+    ] = "audio/webm"
     session_id: str | None = Field(
         default=None,
         min_length=1,
         max_length=36,
         pattern=r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$",
     )
+
+    @model_validator(mode="after")
+    def require_question_or_attachment(self):
+        if (
+            not self.question.strip()
+            and not self.image_base64
+            and not self.audio_base64
+        ):
+            raise ValueError("Une question, une image ou un audio est requis.")
+        return self
 
 
 class Source(BaseModel):
@@ -195,6 +256,7 @@ class ChatResponse(BaseModel):
     answer: str
     sources: list[Source]
     images: list[ImageResult] = Field(default_factory=list)
+    transcript: str | None = None
 
 
 class ConversationResponse(BaseModel):
@@ -251,7 +313,7 @@ async def prepare_chat(
             user.id, conversation_id, limit=12
         )
         history = [
-            HistoryMessage(role=item["role"], content=item["content"][:2000])
+            HistoryMessage(role=item["role"], content=item["content"][:5000])
             for item in previous_messages[-12:]
         ]
         if not previous_messages:
@@ -260,11 +322,64 @@ async def prepare_chat(
             conversation_id,
             role="user",
             content=req.question,
-            metadata={"has_image": req.image_base64 is not None},
+            metadata={
+                "has_image": req.image_base64 is not None,
+                "has_audio": req.audio_base64 is not None,
+            },
         )
     except ConversationStoreError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
-    return req.model_copy(update={"history": history}), history
+    return req.model_copy(
+        update={"history": history, "audio_base64": None}
+    ), history
+
+
+async def transcribe_chat_audio(
+    req: ChatRequest,
+) -> tuple[ChatRequest, str | None]:
+    if not req.audio_base64:
+        return req, None
+    try:
+        audio_bytes = base64.b64decode(req.audio_base64, validate=True)
+    except (ValueError, binascii.Error) as error:
+        raise HTTPException(status_code=422, detail="Le fichier audio est invalide.") from error
+    if not audio_bytes:
+        raise HTTPException(status_code=422, detail="Le fichier audio est vide.")
+    if len(audio_bytes) > MAX_AUDIO_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="L’audio dépasse la taille maximale de 10 Mo.",
+        )
+    try:
+        transcript = await asyncio.to_thread(
+            llm_transcribe_audio, audio_bytes, req.audio_mime
+        )
+    except APIError as error:
+        print(f"[audio] erreur de transcription : {type(error).__name__}: {error}")
+        raise HTTPException(
+            status_code=502,
+            detail="Le service de transcription audio est indisponible.",
+        ) from error
+    except RuntimeError as error:
+        print(f"[audio] transcription non configurée : {error}")
+        raise HTTPException(
+            status_code=503,
+            detail="La transcription audio n’est pas configurée.",
+        ) from error
+    if not transcript:
+        raise HTTPException(
+            status_code=422,
+            detail="Aucune parole claire n’a été détectée dans l’audio.",
+        )
+    question = "\n\n".join(
+        part for part in (req.question.strip(), transcript) if part
+    )
+    if len(question) > 5000:
+        raise HTTPException(
+            status_code=413,
+            detail="La transcription dépasse la longueur maximale autorisée.",
+        )
+    return req.model_copy(update={"question": question}), transcript
 
 
 def decode_base64_image(b64_str: str) -> Image.Image:
@@ -321,7 +436,8 @@ def retrieve_image_captions(query: str):
     result = state["qdrant"].query_points(
         collection_name=IMAGE_CAPTION_COLLECTION, query=vec, limit=IMAGE_TOP_K * 2
     )
-    return [p for p in result.points if p.score >= CAPTION_MIN_SCORE]
+    points = [p for p in result.points if p.score >= CAPTION_MIN_SCORE]
+    return filter_image_captions(query, points)
 
 
 def retrieve_by_image(img: Image.Image):
@@ -400,6 +516,7 @@ def retrieval_query(question: str, history: list[HistoryMessage]) -> str:
     print(f"[rewrite] {time.perf_counter() - t0:.1f}s | {question!r} -> {rewritten!r}")
     return rewritten
 
+
 def to_sources(points) -> list[Source]:
     return [
         Source(page=p.payload["page"], score=p.score, text=p.payload["text"][:200])
@@ -473,6 +590,33 @@ def clear_caption_match(caption_points) -> bool:
     return best >= CAPTION_STRONG and best - second >= CAPTION_MARGIN
 
 
+def image_identity_terms(query: str) -> set[str]:
+    terms = {
+        term.casefold()
+        for term in re.findall(r"[^\W_]+", query, flags=re.UNICODE)
+        if term.casefold() not in IMAGE_QUERY_STOPWORDS
+    }
+    return terms if len(terms) >= 2 else set()
+
+
+def filter_image_captions(query: str, points: list) -> list:
+    required_terms = image_identity_terms(query)
+    if not required_terms:
+        return points
+    return [
+        point
+        for point in points
+        if required_terms.issubset(
+            {
+                term.casefold()
+                for term in re.findall(
+                    r"[^\W_]+", point.payload.get("context", ""), flags=re.UNICODE
+                )
+            }
+        )
+    ]
+
+
 def retrieve_relevant_images(question: str, query: str):
     if not VISUAL_REQUEST.search(question):
         return []
@@ -481,7 +625,12 @@ def retrieve_relevant_images(question: str, query: str):
     caption_points = retrieve_image_captions(query)
     clip_points = []
 
-    if not plural and clear_caption_match(caption_points):
+    identity_terms = image_identity_terms(query)
+    if identity_terms:
+        limit = IMAGE_TOP_K if plural else 1
+        ranked_images = [(point.score, point) for point in caption_points[:limit]]
+        mode = "identité vérifiée"
+    elif not plural and clear_caption_match(caption_points):
         ranked_images = [(caption_points[0].score, caption_points[0])]
         mode = "légende nette"
     else:
@@ -716,11 +865,14 @@ async def chat(
     store: SupabaseConversationStore = Depends(get_conversation_store),
 ):
     """Version sans streaming : la réponse arrive d'un bloc."""
+    req, transcript = await transcribe_chat_audio(req)
     req, _ = await prepare_chat(req, user, store)
     if not req.image_base64 and GREETINGS.match(req.question):
         answer = GREETING_ANSWER
         await store.add_message(req.session_id, role="assistant", content=answer)
-        return ChatResponse(answer=answer, sources=[], images=[])
+        return ChatResponse(
+            answer=answer, sources=[], images=[], transcript=transcript
+        )
     if (
         not req.image_base64
         and not req.history
@@ -732,7 +884,10 @@ async def chat(
             content=UNRESOLVED_REFERENCE_ANSWER,
         )
         return ChatResponse(
-            answer=UNRESOLVED_REFERENCE_ANSWER, sources=[], images=[]
+            answer=UNRESOLVED_REFERENCE_ANSWER,
+            sources=[],
+            images=[],
+            transcript=transcript,
         )
 
     artifacts = AgentArtifacts(
@@ -758,25 +913,24 @@ async def chat(
         answer=answer,
         sources=[Source.model_validate(source) for source in artifacts.sources],
         images=[ImageResult.model_validate(image) for image in artifacts.images],
+        transcript=transcript,
     )
 
 
-@app.post("/chat/stream")
-@limiter.limit("30/minute")
-async def chat_stream(
+def agent_stream_response(
     req: ChatRequest,
-    request: Request,
-    user: AuthenticatedUser = Depends(require_authenticated_user),
-    store: SupabaseConversationStore = Depends(get_conversation_store),
-):
-    """Streaming LangGraph adapté au contrat NDJSON du client Flutter."""
-    req, _ = await prepare_chat(req, user, store)
-
+    *,
+    store: SupabaseConversationStore | None,
+    transcript: str | None,
+) -> StreamingResponse:
     async def generate():
+        if transcript is not None:
+            yield ndjson({"type": "transcript", "content": transcript})
         if not req.image_base64 and GREETINGS.match(req.question):
-            await store.add_message(
-                req.session_id, role="assistant", content=GREETING_ANSWER
-            )
+            if store is not None:
+                await store.add_message(
+                    req.session_id, role="assistant", content=GREETING_ANSWER
+                )
             yield ndjson({"type": "token", "content": GREETING_ANSWER})
             yield ndjson({"type": "done"})
             return
@@ -785,11 +939,12 @@ async def chat_stream(
             and not req.history
             and UNRESOLVED_REFERENCE.match(req.question)
         ):
-            await store.add_message(
-                req.session_id,
-                role="assistant",
-                content=UNRESOLVED_REFERENCE_ANSWER,
-            )
+            if store is not None:
+                await store.add_message(
+                    req.session_id,
+                    role="assistant",
+                    content=UNRESOLVED_REFERENCE_ANSWER,
+                )
             yield ndjson(
                 {"type": "token", "content": UNRESOLVED_REFERENCE_ANSWER}
             )
@@ -847,15 +1002,16 @@ async def chat_stream(
                             first_token_at = time.perf_counter()
                         yield ndjson({"type": "token", "content": content})
 
-            await store.add_message(
-                req.session_id,
-                role="assistant",
-                content="".join(answer_parts),
-                metadata={
-                    "sources": artifacts.sources,
-                    "images": artifacts.images,
-                },
-            )
+            if store is not None:
+                await store.add_message(
+                    req.session_id,
+                    role="assistant",
+                    content="".join(answer_parts),
+                    metadata={
+                        "sources": artifacts.sources,
+                        "images": artifacts.images,
+                    },
+                )
             yield ndjson({"type": "sources", "sources": artifacts.sources})
             yield ndjson({"type": "images", "images": artifacts.images})
             first = (
@@ -864,13 +1020,13 @@ async def chat_stream(
             print(
                 f"[agent] total={time.perf_counter() - started_at:.1f}s | "
                 f"premier token={first} | outils={tools_called} | "
-                f"session={req.session_id or 'legacy'}"
+                f"session={req.session_id or 'telegram'}"
             )
             yield ndjson({"type": "done"})
         except Exception as e:
             print(f"[stream] erreur : {type(e).__name__}: {e}")
             traceback.print_exc()
-            if answer_parts:
+            if store is not None and answer_parts:
                 await store.add_message(
                     req.session_id,
                     role="assistant",
@@ -903,3 +1059,40 @@ async def chat_stream(
         media_type="application/x-ndjson",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@app.post("/chat/stream")
+@limiter.limit("30/minute")
+async def chat_stream(
+    req: ChatRequest,
+    request: Request,
+    user: AuthenticatedUser = Depends(require_authenticated_user),
+    store: SupabaseConversationStore = Depends(get_conversation_store),
+):
+    """Streaming LangGraph adapté au contrat NDJSON du client Flutter."""
+    req, transcript = await transcribe_chat_audio(req)
+    req, _ = await prepare_chat(req, user, store)
+    return agent_stream_response(req, store=store, transcript=transcript)
+
+
+@app.post("/telegram/chat/stream")
+@limiter.limit("30/minute")
+async def telegram_chat_stream(
+    req: ChatRequest,
+    request: Request,
+    telegram_token: str = Header(default="", alias="X-Telegram-Token"),
+):
+    """Endpoint NDJSON privé consommé uniquement par le bot Telegram."""
+    if len(TELEGRAM_INTERNAL_TOKEN) < MIN_TELEGRAM_TOKEN_LENGTH:
+        raise HTTPException(
+            status_code=503,
+            detail="Le secret interne Telegram doit contenir au moins 32 caractères.",
+        )
+    if not hmac.compare_digest(
+        telegram_token.encode("utf-8"),
+        TELEGRAM_INTERNAL_TOKEN.encode("utf-8"),
+    ):
+        raise HTTPException(status_code=401, detail="Authentification invalide.")
+    req, transcript = await transcribe_chat_audio(req)
+    req = req.model_copy(update={"audio_base64": None})
+    return agent_stream_response(req, store=None, transcript=transcript)

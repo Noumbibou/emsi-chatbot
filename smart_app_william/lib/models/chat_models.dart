@@ -49,6 +49,7 @@ class ChatMessage {
   List<ImageResult> images;
   AgentStep? step;
   bool hadImage;
+  bool hadAudio;
   Uint8List? userImageBytes;
 
   ChatMessage({
@@ -59,6 +60,7 @@ class ChatMessage {
     this.images = const [],
     this.step,
     this.hadImage = false,
+    this.hadAudio = false,
     this.userImageBytes,
   });
 }
@@ -87,6 +89,7 @@ ChatMessage chatMessageFromJson(Map<String, dynamic> json) {
     text: json['content'] as String,
     isUser: json['role'] == 'user',
     hadImage: metadata['has_image'] == true,
+    hadAudio: metadata['has_audio'] == true,
     sources: (metadata['sources'] as List<dynamic>? ?? const [])
         .map((source) => Source.fromJson(source as Map<String, dynamic>))
         .toList(),
@@ -105,9 +108,16 @@ class AgentStep {
 
 class ChatChunk {
   final String? token;
+  final String? transcript;
   final List<Source>? sources;
   final List<ImageResult>? images;
   final AgentStep? step;
 
-  const ChatChunk({this.token, this.sources, this.images, this.step});
+  const ChatChunk({
+    this.token,
+    this.transcript,
+    this.sources,
+    this.images,
+    this.step,
+  });
 }

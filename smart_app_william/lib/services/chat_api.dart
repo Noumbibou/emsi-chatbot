@@ -34,6 +34,18 @@ class ChatApi {
     };
   }
 
+  String _serverErrorMessage(int statusCode, String body) {
+    try {
+      final data = jsonDecode(body);
+      if (data is Map<String, dynamic> && data['detail'] is String) {
+        return data['detail'] as String;
+      }
+    } on FormatException {
+      // Fall back to the HTTP status when the server does not return JSON.
+    }
+    return 'Erreur du serveur ($statusCode).';
+  }
+
   Future<List<Conversation>> listConversations() async {
     final client = createHttpClient();
     try {
@@ -152,7 +164,9 @@ class ChatApi {
           .timeout(const Duration(seconds: 180));
 
       if (response.statusCode != 200) {
-        throw ChatApiException('Erreur du serveur (${response.statusCode}).');
+        throw ChatApiException(
+          _serverErrorMessage(response.statusCode, response.body),
+        );
       }
 
       final data =
@@ -183,6 +197,8 @@ class ChatApi {
   Stream<ChatChunk> askStream(
     String question, {
     Uint8List? imageBytes,
+    Uint8List? audioBytes,
+    String audioMime = 'audio/wav',
     String? sessionId,
   }) async* {
     final client = createHttpClient();
@@ -196,6 +212,10 @@ class ChatApi {
       if (imageBytes != null) {
         payload['image_base64'] = base64Encode(imageBytes);
       }
+      if (audioBytes != null) {
+        payload['audio_base64'] = base64Encode(audioBytes);
+        payload['audio_mime'] = audioMime;
+      }
 
       final request = http.Request('POST', _uri('chat/stream'))
         ..headers.addAll(_headers(json: true))
@@ -206,7 +226,12 @@ class ChatApi {
           .timeout(const Duration(seconds: 180));
 
       if (response.statusCode != 200) {
-        throw ChatApiException('Erreur du serveur (${response.statusCode}).');
+        throw ChatApiException(
+          _serverErrorMessage(
+            response.statusCode,
+            await response.stream.bytesToString(),
+          ),
+        );
       }
 
       final lines = response.stream
@@ -227,6 +252,8 @@ class ChatApi {
             );
           case 'token':
             yield ChatChunk(token: event['content'] as String);
+          case 'transcript':
+            yield ChatChunk(transcript: event['content'] as String);
           case 'error':
             throw ChatApiException(event['message'] as String);
           case 'images':

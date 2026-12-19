@@ -16,8 +16,12 @@ AGENT_SYSTEM_PROMPT = (
     "search_images_by_text et search_images_by_caption pour trouver des illustrations. "
     "Utilise les outils d'image seulement si la demande porte sur une image, une photo "
     "ou une illustration. Combine plusieurs outils si la réponse le nécessite et fonde "
-    "ta réponse uniquement sur leurs résultats. Si l'utilisateur a joint une photo, "
-    "appelle match_uploaded_image avant de répondre."
+    "ta réponse uniquement sur leurs résultats. Pour attribuer une identité ou un titre "
+    "à une personne sur une image, exige que le texte associé à cette image contienne "
+    "explicitement ce nom et ce titre ; le texte général de la page ne suffit pas. Si "
+    "un outil d'image indique qu'une image a été trouvée, ne dis pas qu'aucune image "
+    "n'est disponible ; indique la page fournie par l'outil. Si l'utilisateur a joint "
+    "une photo, appelle match_uploaded_image avant de répondre."
 )
 
 REWRITE_SYSTEM = (

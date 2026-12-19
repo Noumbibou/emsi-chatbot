@@ -6,6 +6,16 @@ from langchain_core.tools import tool
 SearchResult = tuple[list[dict], str]
 
 
+def image_search_result(images: list[dict], context: str, not_found: str) -> str:
+    if not images:
+        return context or not_found
+    return "\n\n".join(
+        f"Image trouvée dans la brochure EMSI (page {image.get('page', '?')}). "
+        f"Texte associé : {image.get('context') or '(aucun texte associé)'}"
+        for image in images
+    )
+
+
 @dataclass
 class AgentArtifacts:
     _sources: dict[tuple[int, str], dict] = field(default_factory=dict)
@@ -50,17 +60,19 @@ def create_tools(
 
     @tool
     def search_images_by_text(query: str) -> str:
-        """Recherche les illustrations EMSI correspondant sémantiquement au texte."""
+        """Recherche des images EMSI et indique explicitement les pages trouvées."""
         images, context = image_text_search(query)
         artifacts.add_images(images)
-        return context or "Aucune illustration pertinente trouvée."
+        return image_search_result(
+            images, context, "Aucune illustration pertinente trouvée."
+        )
 
     @tool
     def search_images_by_caption(query: str) -> str:
-        """Recherche les images à partir de leurs légendes et textes associés."""
+        """Recherche des images EMSI à partir de leurs légendes et textes associés."""
         images, context = image_caption_search(query)
         artifacts.add_images(images)
-        return context or "Aucune légende pertinente trouvée."
+        return image_search_result(images, context, "Aucune légende pertinente trouvée.")
 
     tools = [search_brochure, search_images_by_text, search_images_by_caption]
     if uploaded_image_match is not None:
