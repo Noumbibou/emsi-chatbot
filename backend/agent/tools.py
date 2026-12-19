@@ -10,6 +10,7 @@ SearchResult = tuple[list[dict], str]
 class AgentArtifacts:
     _sources: dict[tuple[int, str], dict] = field(default_factory=dict)
     _images: dict[str, dict] = field(default_factory=dict)
+    max_images: int = 4
 
     def add_sources(self, sources: list[dict]) -> None:
         for source in sources:
@@ -17,6 +18,10 @@ class AgentArtifacts:
 
     def add_images(self, images: list[dict]) -> None:
         for image in images:
+            if image["file"] in self._images:
+                continue
+            if len(self._images) >= self.max_images:
+                break
             self._images[image["file"]] = image
 
     @property

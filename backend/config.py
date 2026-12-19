@@ -28,12 +28,18 @@ TEXT_IMAGE_MODEL = os.getenv(
 IMAGE_CAPTION_COLLECTION = os.getenv("IMAGE_CAPTION_COLLECTION", "emsi_image_captions")
 
 # Origines autorisées pour le navigateur (Flutter/web et outils de dev).
-# "" => "*" en développement ; en production, lister les origines séparées par des virgules.
+APP_ENV = os.getenv("APP_ENV", "development").lower()
 CORS_ORIGINS = [
     origin.strip()
     for origin in os.getenv("CORS_ORIGINS", "*").split(",")
     if origin.strip()
 ] or ["*"]
+if APP_ENV == "production" and "*" in CORS_ORIGINS:
+    raise RuntimeError("CORS_ORIGINS doit être explicite en production.")
+
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
+SUPABASE_ANON_KEY = os.getenv("SUPABASE_ANON_KEY", "")
+SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
 
 # Timeout du client Qdrant (évite de bloquer indéfiniment si la VM WSL est éteinte).
 QDRANT_TIMEOUT = float(os.getenv("QDRANT_TIMEOUT", "30"))

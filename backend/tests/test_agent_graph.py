@@ -65,24 +65,27 @@ class AgentGraphTests(unittest.IsolatedAsyncioTestCase):
         )
 
         first = await graph.ainvoke(
-            {"messages": [HumanMessage(content="directeur")]},
+            {"messages": [HumanMessage(content="directeur")], "tool_rounds": 0},
             config={"configurable": {"thread_id": "session-a"}},
         )
         follow_up = await graph.ainvoke(
-            {"messages": [HumanMessage(content="qui est-il ?")]},
+            {"messages": [HumanMessage(content="qui est-il ?")], "tool_rounds": 0},
             config={"configurable": {"thread_id": "session-a"}},
         )
         third_turn = await graph.ainvoke(
-            {"messages": [HumanMessage(content="et le campus ?")]},
+            {"messages": [HumanMessage(content="et le campus ?")], "tool_rounds": 0},
             config={"configurable": {"thread_id": "session-a"}},
         )
         for turn_number in range(4, 8):
             latest = await graph.ainvoke(
-                {"messages": [HumanMessage(content=f"question {turn_number}")]},
+                {
+                    "messages": [HumanMessage(content=f"question {turn_number}")],
+                    "tool_rounds": 0,
+                },
                 config={"configurable": {"thread_id": "session-a"}},
             )
         isolated = await graph.ainvoke(
-            {"messages": [HumanMessage(content="campus")]},
+            {"messages": [HumanMessage(content="campus")], "tool_rounds": 0},
             config={"configurable": {"thread_id": "session-b"}},
         )
 
@@ -93,6 +96,51 @@ class AgentGraphTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(isolated["messages"][-1].content, "history turns: 1")
         self.assertEqual(len(searches), 16)
         self.assertCountEqual({tool_name for tool_name, _ in searches}, {"brochure", "images"})
+
+    async def test_repeated_tool_calls_are_bounded_and_finalized(self):
+        searches = []
+
+        @tool
+        def search_brochure(query: str) -> str:
+            """Search the brochure."""
+            searches.append(query)
+            return f"document result for {query}"
+
+        def looping_model(messages):
+            if "budget d'appels aux outils est atteint" in messages[0].content:
+                return AIMessage(content="Synthèse finale à partir des résultats.")
+            return AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "search_brochure",
+                        "args": {"query": "EMSI"},
+                        "id": f"search-{len(searches)}-{len(messages)}",
+                        "type": "tool_call",
+                    }
+                ],
+            )
+
+        graph = build_agent(
+            [search_brochure],
+            model_name="fake",
+            base_url="http://localhost",
+            api_key="test",
+            temperature=0,
+            max_tokens=50,
+            checkpointer=None,
+            agent_model=RunnableLambda(looping_model),
+        )
+
+        result = await graph.ainvoke(
+            {"messages": [HumanMessage(content="Présente l'EMSI")], "tool_rounds": 0}
+        )
+
+        self.assertEqual(len(searches), 3)
+        self.assertEqual(
+            result["messages"][-1].content,
+            "Synthèse finale à partir des résultats.",
+        )
 
 
 class AgentToolTests(unittest.TestCase):
@@ -128,6 +176,17 @@ class AgentToolTests(unittest.TestCase):
         self.assertEqual(upload_result, "matched: décris la photo")
         self.assertEqual(artifacts.sources[0]["page"], 9)
         self.assertEqual(artifacts.images[0]["file"], "image.jpg")
+
+    def test_artifacts_respect_single_image_limit(self):
+        artifacts = AgentArtifacts(max_images=1)
+        artifacts.add_images(
+            [
+                {"file": "first.jpg"},
+                {"file": "second.jpg"},
+            ]
+        )
+
+        self.assertEqual([image["file"] for image in artifacts.images], ["first.jpg"])
 
 
 if __name__ == "__main__":

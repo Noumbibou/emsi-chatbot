@@ -1,4 +1,5 @@
 import base64
+import asyncio
 import gc
 import io
 import json
@@ -9,9 +10,10 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from threading import RLock
 from typing import Literal
+from uuid import UUID
 
 from langchain_core.messages import AIMessage, HumanMessage
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 
 from llm import chat_once as llm_chat_once
 from llm import vision_once as llm_vision_once
@@ -23,14 +25,18 @@ from PIL import Image
 from pydantic import BaseModel, Field
 from qdrant_client import QdrantClient
 from sentence_transformers import SentenceTransformer
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+from slowapi.util import get_remote_address
 
+from auth import AuthenticatedUser, require_authenticated_user
 from agent.graph import build_agent
-from agent.memory import conversation_memory, session_config
 from agent.prompts import (
     REWRITE_SYSTEM,
     VISION_SYSTEM_PROMPT,
 )
 from agent.tools import AgentArtifacts, create_tools
+from conversation_store import ConversationStoreError, SupabaseConversationStore
 from config import (
     CORS_ORIGINS,
     COLLECTION,
@@ -46,6 +52,9 @@ from config import (
     IMAGE_MODEL,
     QDRANT_TIMEOUT,
     QDRANT_URL,
+    SUPABASE_ANON_KEY,
+    SUPABASE_SERVICE_ROLE_KEY,
+    SUPABASE_URL,
     TEXT_IMAGE_MODEL,
     TOP_K,
     XAI_API_KEY,
@@ -125,6 +134,9 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="EMSI ChatBot API", lifespan=lifespan)
+limiter = Limiter(key_func=get_remote_address)
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 app.add_middleware(
     CORSMiddleware,
@@ -142,7 +154,6 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
     print(
         f"[422] {request.url.path} | "
         f"content-type={request.headers.get('content-type')!r} | "
-        f"body={str(exc.body)[:200]!r} | "
         f"erreurs={[(e['loc'], e['type']) for e in exc.errors()]}"
     )
     return JSONResponse(status_code=422, content={"detail": "Requête invalide."})
@@ -156,12 +167,12 @@ class HistoryMessage(BaseModel):
 class ChatRequest(BaseModel):
     question: str = Field(min_length=1, max_length=1000)
     history: list[HistoryMessage] = Field(default_factory=list, max_length=20)
-    image_base64: str | None = None
+    image_base64: str | None = Field(default=None, max_length=14_000_000)
     session_id: str | None = Field(
         default=None,
         min_length=1,
-        max_length=128,
-        pattern=r"^[A-Za-z0-9._:-]+$",
+        max_length=36,
+        pattern=r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$",
     )
 
 
@@ -184,6 +195,76 @@ class ChatResponse(BaseModel):
     answer: str
     sources: list[Source]
     images: list[ImageResult] = Field(default_factory=list)
+
+
+class ConversationResponse(BaseModel):
+    id: str
+    title: str
+    created_at: str
+    updated_at: str
+
+
+class StoredMessageResponse(BaseModel):
+    id: int
+    role: Literal["user", "assistant"]
+    content: str
+    metadata: dict = Field(default_factory=dict)
+    created_at: str
+
+
+def get_conversation_store() -> SupabaseConversationStore:
+    try:
+        return SupabaseConversationStore()
+    except ConversationStoreError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+
+
+async def require_owned_conversation(
+    store: SupabaseConversationStore,
+    user: AuthenticatedUser,
+    conversation_id: str | None,
+) -> str:
+    if conversation_id is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Une session de conversation est requise.",
+        )
+    try:
+        conversation = await store.get_conversation(user.id, conversation_id)
+    except ConversationStoreError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="Conversation introuvable.")
+    return conversation_id
+
+
+async def prepare_chat(
+    req: ChatRequest,
+    user: AuthenticatedUser,
+    store: SupabaseConversationStore,
+) -> tuple[ChatRequest, list[HistoryMessage]]:
+    conversation_id = await require_owned_conversation(
+        store, user, req.session_id
+    )
+    try:
+        previous_messages = await store.list_messages(
+            user.id, conversation_id, limit=12
+        )
+        history = [
+            HistoryMessage(role=item["role"], content=item["content"][:2000])
+            for item in previous_messages[-12:]
+        ]
+        if not previous_messages:
+            await store.set_title_if_new(user.id, conversation_id, req.question)
+        await store.add_message(
+            conversation_id,
+            role="user",
+            content=req.question,
+            metadata={"has_image": req.image_base64 is not None},
+        )
+    except ConversationStoreError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    return req.model_copy(update={"history": history}), history
 
 
 def decode_base64_image(b64_str: str) -> Image.Image:
@@ -432,7 +513,77 @@ def ndjson(event: dict) -> str:
 
 @app.get("/health")
 def health():
-    return {"status": "ok"}
+    auth_configured = bool(SUPABASE_URL and SUPABASE_ANON_KEY)
+    conversation_store_configured = bool(
+        SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY
+    )
+    return {
+        "status": (
+            "ok" if auth_configured and conversation_store_configured else "degraded"
+        ),
+        "auth_configured": auth_configured,
+        "conversation_store_configured": conversation_store_configured,
+    }
+
+
+@app.get("/conversations", response_model=list[ConversationResponse])
+async def list_conversations(
+    user: AuthenticatedUser = Depends(require_authenticated_user),
+    store: SupabaseConversationStore = Depends(get_conversation_store),
+):
+    try:
+        return await store.list_conversations(user.id)
+    except ConversationStoreError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+
+
+@app.post(
+    "/conversations",
+    response_model=ConversationResponse,
+    status_code=201,
+)
+async def create_conversation(
+    user: AuthenticatedUser = Depends(require_authenticated_user),
+    store: SupabaseConversationStore = Depends(get_conversation_store),
+):
+    try:
+        return await store.create_conversation(user.id)
+    except ConversationStoreError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+
+
+@app.get(
+    "/conversations/{conversation_id}/messages",
+    response_model=list[StoredMessageResponse],
+)
+async def get_conversation_messages(
+    conversation_id: UUID,
+    user: AuthenticatedUser = Depends(require_authenticated_user),
+    store: SupabaseConversationStore = Depends(get_conversation_store),
+):
+    conversation_id = str(conversation_id)
+    await require_owned_conversation(store, user, conversation_id)
+    try:
+        return await store.list_messages(user.id, conversation_id)
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except ConversationStoreError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+
+
+@app.delete("/conversations/{conversation_id}", status_code=204)
+async def delete_conversation(
+    conversation_id: UUID,
+    user: AuthenticatedUser = Depends(require_authenticated_user),
+    store: SupabaseConversationStore = Depends(get_conversation_store),
+):
+    try:
+        deleted = await store.delete_conversation(user.id, str(conversation_id))
+    except ConversationStoreError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Conversation introuvable.")
+    return Response(status_code=204)
 
 
 @app.get("/v1/models")
@@ -456,7 +607,7 @@ def models():
 
 
 def build_request_agent(req: ChatRequest, artifacts: AgentArtifacts):
-    history = req.history if not req.session_id else []
+    history = req.history
 
     def search_brochure(query: str):
         search_query = expand_query(retrieval_query(query, history))
@@ -470,7 +621,7 @@ def build_request_agent(req: ChatRequest, artifacts: AgentArtifacts):
 
     def search_images_by_text(query: str):
         search_query = expand_query(retrieval_query(query, history))
-        ranked = retrieve_relevant_images(f"images {search_query}", search_query)
+        ranked = retrieve_relevant_images(req.question, search_query)
         images = [image.model_dump() for image in to_images(ranked)]
         context = "\n\n".join(
             f"[Page {point.payload['page']}] "
@@ -480,8 +631,12 @@ def build_request_agent(req: ChatRequest, artifacts: AgentArtifacts):
         return images, context
 
     def search_images_by_caption(query: str):
+        if not VISUAL_REQUEST.search(req.question):
+            return [], ""
         search_query = expand_query(retrieval_query(query, history))
         points = retrieve_image_captions(search_query)
+        limit = IMAGE_TOP_K if PLURAL_VISUAL.search(req.question) else 1
+        points = points[:limit]
         ranked = [(point.score, point) for point in points]
         images = [image.model_dump() for image in to_images(ranked)]
         context = "\n\n".join(
@@ -523,24 +678,21 @@ def build_request_agent(req: ChatRequest, artifacts: AgentArtifacts):
         api_key=XAI_API_KEY,
         temperature=GROK_TEMPERATURE,
         max_tokens=GROK_MAX_TOKENS,
-        checkpointer=conversation_memory if req.session_id else None,
+        checkpointer=None,
     )
 
 
 def agent_input(req: ChatRequest) -> dict:
     messages = []
-    if not req.session_id:
-        for item in req.history:
-            message_type = HumanMessage if item.role == "user" else AIMessage
-            messages.append(message_type(content=item.content))
+    for item in req.history:
+        message_type = HumanMessage if item.role == "user" else AIMessage
+        messages.append(message_type(content=item.content))
     messages.append(HumanMessage(content=req.question))
-    return {"messages": messages}
+    return {"messages": messages, "tool_rounds": 0}
 
 
-def agent_config(req: ChatRequest) -> dict:
-    config = session_config(req.session_id) if req.session_id else {}
-    config["recursion_limit"] = 12
-    return config
+def agent_config() -> dict:
+    return {"recursion_limit": 12}
 
 
 def message_text(content) -> str:
@@ -556,25 +708,52 @@ def message_text(content) -> str:
 
 
 @app.post("/chat", response_model=ChatResponse)
-def chat(req: ChatRequest):
+@limiter.limit("30/minute")
+async def chat(
+    req: ChatRequest,
+    request: Request,
+    user: AuthenticatedUser = Depends(require_authenticated_user),
+    store: SupabaseConversationStore = Depends(get_conversation_store),
+):
     """Version sans streaming : la réponse arrive d'un bloc."""
+    req, _ = await prepare_chat(req, user, store)
     if not req.image_base64 and GREETINGS.match(req.question):
-        return ChatResponse(answer=GREETING_ANSWER, sources=[], images=[])
+        answer = GREETING_ANSWER
+        await store.add_message(req.session_id, role="assistant", content=answer)
+        return ChatResponse(answer=answer, sources=[], images=[])
     if (
         not req.image_base64
         and not req.history
         and UNRESOLVED_REFERENCE.match(req.question)
     ):
+        await store.add_message(
+            req.session_id,
+            role="assistant",
+            content=UNRESOLVED_REFERENCE_ANSWER,
+        )
         return ChatResponse(
             answer=UNRESOLVED_REFERENCE_ANSWER, sources=[], images=[]
         )
 
-    artifacts = AgentArtifacts()
+    artifacts = AgentArtifacts(
+        max_images=IMAGE_TOP_K if PLURAL_VISUAL.search(req.question) else 1
+    )
     graph = build_request_agent(req, artifacts)
-    result = graph.invoke(agent_input(req), config=agent_config(req))
+    result = await asyncio.to_thread(
+        graph.invoke, agent_input(req), config=agent_config()
+    )
     answer = message_text(result["messages"][-1].content)
     if not answer:
         raise RuntimeError("L'agent a terminé sans réponse textuelle.")
+    await store.add_message(
+        req.session_id,
+        role="assistant",
+        content=answer,
+        metadata={
+            "sources": artifacts.sources,
+            "images": artifacts.images,
+        },
+    )
     return ChatResponse(
         answer=answer,
         sources=[Source.model_validate(source) for source in artifacts.sources],
@@ -583,11 +762,21 @@ def chat(req: ChatRequest):
 
 
 @app.post("/chat/stream")
-async def chat_stream(req: ChatRequest):
+@limiter.limit("30/minute")
+async def chat_stream(
+    req: ChatRequest,
+    request: Request,
+    user: AuthenticatedUser = Depends(require_authenticated_user),
+    store: SupabaseConversationStore = Depends(get_conversation_store),
+):
     """Streaming LangGraph adapté au contrat NDJSON du client Flutter."""
+    req, _ = await prepare_chat(req, user, store)
 
     async def generate():
         if not req.image_base64 and GREETINGS.match(req.question):
+            await store.add_message(
+                req.session_id, role="assistant", content=GREETING_ANSWER
+            )
             yield ndjson({"type": "token", "content": GREETING_ANSWER})
             yield ndjson({"type": "done"})
             return
@@ -596,21 +785,29 @@ async def chat_stream(req: ChatRequest):
             and not req.history
             and UNRESOLVED_REFERENCE.match(req.question)
         ):
+            await store.add_message(
+                req.session_id,
+                role="assistant",
+                content=UNRESOLVED_REFERENCE_ANSWER,
+            )
             yield ndjson(
                 {"type": "token", "content": UNRESOLVED_REFERENCE_ANSWER}
             )
             yield ndjson({"type": "done"})
             return
 
-        artifacts = AgentArtifacts()
+        artifacts = AgentArtifacts(
+            max_images=IMAGE_TOP_K if PLURAL_VISUAL.search(req.question) else 1
+        )
         tools_called = []
         started_at = time.perf_counter()
         first_token_at = None
+        answer_parts = []
         try:
             graph = build_request_agent(req, artifacts)
             async for event in graph.astream_events(
                 agent_input(req),
-                config=agent_config(req),
+                config=agent_config(),
                 version="v2",
             ):
                 event_type = event.get("event")
@@ -641,14 +838,24 @@ async def chat_stream(req: ChatRequest):
                     )
                 elif (
                     event_type == "on_chat_model_stream"
-                    and metadata.get("langgraph_node") == "agent"
+                    and metadata.get("langgraph_node") in {"agent", "finalize"}
                 ):
                     content = message_text(event["data"]["chunk"].content)
                     if content:
+                        answer_parts.append(content)
                         if first_token_at is None:
                             first_token_at = time.perf_counter()
                         yield ndjson({"type": "token", "content": content})
 
+            await store.add_message(
+                req.session_id,
+                role="assistant",
+                content="".join(answer_parts),
+                metadata={
+                    "sources": artifacts.sources,
+                    "images": artifacts.images,
+                },
+            )
             yield ndjson({"type": "sources", "sources": artifacts.sources})
             yield ndjson({"type": "images", "images": artifacts.images})
             first = (
@@ -663,25 +870,32 @@ async def chat_stream(req: ChatRequest):
         except Exception as e:
             print(f"[stream] erreur : {type(e).__name__}: {e}")
             traceback.print_exc()
+            if answer_parts:
+                await store.add_message(
+                    req.session_id,
+                    role="assistant",
+                    content="".join(answer_parts),
+                    metadata={
+                        "partial": True,
+                        "sources": artifacts.sources,
+                        "images": artifacts.images,
+                    },
+                )
             if artifacts.sources:
                 yield ndjson({"type": "sources", "sources": artifacts.sources})
             if artifacts.images:
                 yield ndjson({"type": "images", "images": artifacts.images})
-            evidence_items = [source["text"] for source in artifacts.sources]
-            evidence_items.extend(
-                image["context"] for image in artifacts.images if image["context"]
+            yield ndjson(
+                {
+                    "type": "token",
+                    "content": (
+                        "J’ai trouvé des éléments pertinents, mais je n’ai pas pu "
+                        "terminer leur synthèse. Veuillez réessayer."
+                        if artifacts.sources or artifacts.images
+                        else "Je n’ai pas pu terminer la recherche. Veuillez réessayer."
+                    ),
+                }
             )
-            evidence = " ".join(evidence_items)[:1200]
-            if evidence:
-                yield ndjson(
-                    {
-                        "type": "token",
-                        "content": (
-                            "Je n’ai pas pu terminer la réponse. Voici les extraits "
-                            f"retrouvés : {evidence}"
-                        ),
-                    }
-                )
             yield ndjson({"type": "error", "message": "Erreur pendant la génération."})
 
     return StreamingResponse(

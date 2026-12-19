@@ -3,7 +3,7 @@
 > **Document de pilotage unique** : analyse, décisions, phases et suivi du projet.
 > On avance **étape par étape** : à chaque phase, je te propose les modifications, tu valides, on coche les cases ici.
 >
-> Dernière mise à jour : **14 décembre 2026** — **Phase 5 en cours** (intégration Flutter ; validation réelle de la mémoire serveur encore attendue).
+> Dernière mise à jour : **19 décembre 2026** — **Phases 4 et 5 en cours** (persistance des discussions et navigation Flutter).
 
 ---
 
@@ -38,15 +38,15 @@ lab_flutter/
 | **RAG images** | ✅ | 3 collections : `emsi_images` (CLIP ViT-B-32), `emsi_image_captions` (BGE-M3 sur le texte voisin). Fusion **RRF** (`k=60`), réécriture de requête, seuils calibrés. ≈120 images extraites de la brochure. |
 | **Recherche image → image** | ✅ | L'utilisateur envoie une photo : comparaison CLIP, réponse VLM avec garde-fou explicite (« correspondance avec la brochure, pas reconnaissance faciale »). |
 | **Streaming** | ✅ | `/chat/stream` en NDJSON : `step`, `sources`, `images`, `token`, `done`, `error`. Consommé par Flutter. |
-| **Interface Flutter** | ✅ | Auth Supabase, home, écran vocal (TTS), chat streaming, sources/images, pièce jointe et progression de l'agent. |
+| **Interface Flutter** | 🔄 | Auth Supabase, chat streaming, sources/images et progression agent ; historique multi-discussions en intégration. |
 | **Sécurité de base** | ✅ | Clés dans `.env`, déjà ignorées par Git (`.env`, `.env.*`, `!.env.example`). |
 
 ### 1.3 Limites et dette technique identifiées
 
 - **LLM local (Ollama)** : `gemma3:4b` / `qwen2.5:3b` → RAM, latence, qualité de rédaction limitée ; le même `LLM_MODEL` est utilisé comme modèle de vision, ce qui est discutable.
-- **Mémoire** : LangGraph conserve les tours par `session_id` en RAM (perdus au redémarrage du backend). Flutter conserve aussi l'historique client comme repli jusqu'à la validation réelle de la mémoire serveur.
+- **Mémoire** : les conversations et messages sont conçus pour être persistés dans Supabase et rechargés dans le contexte LangGraph. Le schéma doit être appliqué et les clés backend configurées pour activer le parcours réel.
 - **Prompting dispersé** : `SYSTEM_PROMPT`, `REWRITE_SYSTEM` et les prompts vision sont codés en dur dans `main.py` (≈690 lignes) ; difficile à faire évoluer.
-- **API non protégée** : CORS `*` (dev uniquement), pas de vérification du token Supabase côté backend, pas de rate limiting.
+- **API** : authentification Supabase, stockage et limite de débit implémentés ; migration/configuration des clés et validation sur le projet réel encore nécessaires.
 - **Qualité non mesurée** : aucun jeu de test, aucun score de retrieval, ajustement des seuils « à la main ».
 - **Déploiement** : seul Qdrant est dockerisé ; le backend et le bot ne le sont pas.
 - **Petits bugs** : doublon `import uuid` dans `ingest_text.py` (lignes 1 et 3), scripts de test qui chargeront les modèles à chaque exécution (normal).
@@ -195,7 +195,7 @@ Légende : ⬜ à faire · 🔄 en cours · ✅ terminé
 - [x] Créer `backend/agent/` :
   - `tools.py` : `search_brochure`, `search_images_by_text`, `search_images_by_caption`, `match_uploaded_image` (wrappers des fonctions actuelles).
   - `prompts.py` : prompts de l'agent et de vision hors de `main.py`.
-  - `memory.py` : mémoire LangGraph par `session_id`, fenêtre de 6 échanges, en RAM côté serveur.
+  - Historique applicatif persisté dans Supabase ; les 6 derniers échanges sont rechargés dans le graphe pour maintenir le contexte après redémarrage.
   - `graph.py` : graphe d'agent avec *tool-calling* Groq et branchement conditionnel des outils.
 - [x] Étendre `ChatRequest` : `session_id: str | None` ; garder `history` pour compatibilité avec les clients actuels.
 - [x] Nouveaux événements NDJSON : `step` (outil et statut), en plus de `sources`, `images`, `token`, `done`, `error`.
@@ -204,30 +204,37 @@ Légende : ⬜ à faire · 🔄 en cours · ✅ terminé
 - [x] Tests sans appel réseau : cycle multi-outils, mémoire isolée entre sessions sur 3 tours, adaptation NDJSON.
 - [ ] **Validation réelle restante** : lancer une question texte, une question combinant brochure + images, puis 3 tours avec le même `session_id` contre Groq et Qdrant.
 
-> Flutter envoie maintenant un `session_id` UUID par utilisateur ; l'historique client reste transmis pour compatibilité jusqu'à la validation de la mémoire serveur avec Groq et Qdrant.
+> Flutter transmet maintenant le `session_id` de la conversation côté serveur. Le backend recharge les derniers échanges depuis Supabase à chaque requête ; la validation réelle avec Groq/Qdrant reste à faire.
 
 ---
 
-### ⬜ Phase 4 — Backend « production »
+### 🔄 Phase 4 — Authentification et persistance backend
 
-- [ ] `backend/Dockerfile` et `infra/docker-compose.yml` complet (backend + Qdrant + bot).
-- [ ] Vérification du JWT Supabase sur `/chat` et `/chat/stream` (mode invité autorisé pour Telegram).
-- [ ] CORS piloté par `CORS_ORIGINS`, rate limiting (`slowapi`), limite de taille d'image.
-- [ ] `/health` enrichi : Qdrant + Grok + mémoire.
-- [ ] Logs structurés avec `session_id`, outils appelés, tokens Grok.
+- [x] Vérifier le jeton Supabase sur les routes chat et conversations via Auth Supabase.
+- [x] Ajouter les tables `conversations` / `chat_messages`, politiques RLS et index dans `backend/migrations/001_chat_history.sql`.
+- [x] Ajouter les routes authentifiées pour créer, lister, charger et supprimer les conversations.
+- [x] Persister messages, sources et résultats d'image ; recharger jusqu'à 6 échanges pour le contexte de l'agent.
+- [x] CORS configurable et refus du wildcard lorsque `APP_ENV=production`.
+- [x] Limiter le chat à 30 requêtes/minute par adresse IP et l'image encodée à 14 Mo.
+- [x] `/health` expose l'état de configuration auth/persistance sans divulguer de secrets.
+- [ ] Appliquer la migration SQL dans Supabase et renseigner `SUPABASE_URL`, `SUPABASE_ANON_KEY` et `SUPABASE_SERVICE_ROLE_KEY` dans `backend/.env`.
+- [ ] Valider les accès avec deux comptes distincts et les requêtes réelles Flutter.
+- [ ] Docker et durcissement du déploiement restent reportés (pas de déploiement prévu maintenant).
 
 ---
 
 ### 🔄 Phase 5 — Flutter s'adapte à l'agent
 
-- [x] Générer un UUID au login réussi, le persister par utilisateur Supabase et l'envoyer comme `session_id` ; renouveler l'identifiant sur « Nouvelle conversation ».
+- [x] Créer des conversations via le backend, liées au compte Supabase ; chaque discussion a un `session_id` distinct.
 - [x] `chat_api.dart` : décoder les événements NDJSON `step`.
 - [x] `chat_models.dart` : ajouter les données d'étape à `ChatChunk`.
 - [x] `chat_page.dart` : afficher la progression des outils de recherche et d'analyse d'image.
-- [ ] Supprimer l'historique client après validation réelle de la mémoire serveur ; il est conservé actuellement comme repli de compatibilité.
+- [x] Historique latéral sur grand écran, tiroir sur mobile, création, sélection et suppression de discussions.
+- [x] Charger les anciens messages et leurs sources/images depuis le serveur ; le contexte client n'est plus renvoyé au backend.
+- [ ] Les fichiers des images téléversées ne sont pas archivés (seule leur présence est indiquée dans l'historique).
 - [ ] Option : TTS de la réponse finale (le package `flutter_tts` est déjà présent).
-- [x] Tests automatisés : `flutter analyze` et `flutter test`.
-- [ ] Test manuel Web / émulateur / appareil physique (`--dart-define=API_BASE_URL=...`).
+- [x] Tests automatisés : `flutter analyze` et `flutter test`, dont navigation historique desktop/mobile.
+- [ ] Test réel Web / émulateur / appareil physique après configuration de Supabase et exécution de la migration.
 - [ ] **Critère de sortie** : streaming fluide, sources/images affichés, mémoire serveur effective.
 
 ---
@@ -273,7 +280,7 @@ Légende : ⬜ à faire · 🔄 en cours · ✅ terminé
 1. **Coût** : un tour d'agent peut appeler plusieurs outils et modèles ; limiter les cycles (récursion) et surveiller les tokens Groq/xAI.
 2. **Noms de modèles** : très évolutifs chez xAI → toujours via variables d'environnement, à confirmer en console.
 3. **Vision** : Grok attend un format `image_url` (data URI) différent du format Ollama ; garder le chemin « pas de correspondance » sans appel VLM.
-4. **Double historique** : si Flutter envoie 6 messages **et** que l'agent a sa mémoire serveur, le prompt grossit et se répète → désactiver l'historique client après validation de la phase 5.
+4. **Contexte de conversation** : le backend est la source de vérité ; Flutter ne renvoie pas d'historique libre dans les requêtes de chat.
 5. **Comparabilité** : ne pas modifier les seuils RAG en même temps que le générateur, sinon impossible d'attribuer une régression.
 6. **Sécurité** : la clé Grok ne doit jamais transiter par le mobile ou le bot ; seul le backend l'utilise.
 7. **Cohérence du contrat** : tout changement du format NDJSON doit être répercuté dans `chat_api.dart` **et** dans le bot Telegram.
@@ -300,15 +307,16 @@ python eval/run_eval.py --no-expand      # référence avant expansion métier
 python eval/snapshot_qdrant.py
 
 # API
+# Exécuter une fois backend/migrations/001_chat_history.sql dans Supabase > SQL Editor.
+# Configurer les trois variables SUPABASE_* dans backend/.env ; la service role key reste backend-only.
 uvicorn main:app --reload --port 8000
 
 # Flutter
-flutter run --dart-define=API_BASE_URL=http://192.168.1.20:8000
+flutter run -d edge --dart-define=API_BASE_URL=http://127.0.0.1:8000
 
 # Vérification rapide
 curl http://localhost:8000/health
-curl -X POST http://localhost:8000/chat -H "Content-Type: application/json" \
-     -d '{"question":"Quelles sont les filières de l EMSI ?"}'
+# Les routes /chat et /conversations exigent Authorization: Bearer <jeton Supabase>.
 ```
 
 ---
@@ -320,9 +328,9 @@ curl -X POST http://localhost:8000/chat -H "Content-Type: application/json" \
 | 1. Figer le RAG | ✅ Terminé | 14/12/2026 | 5/5 questions, snapshots créés, expansion métier ajoutée |
 | 2. Migration Grok | ⬜ À faire | — | Contrat NDJSON inchangé — **je demanderai la clé Grok avant de coder cette phase** |
 | 3. Agent LangGraph | 🔄 En cours | 14/12/2026 | Outils + mémoire serveur par `session_id` |
-| 4. Backend prod | ⬜ À faire | — | Docker + JWT + rate limit |
-| 5. Flutter | 🔄 En cours | 14/12/2026 | Intégration et tests automatisés faits ; test réel et validation mémoire à faire |
+| 4. Backend auth/persistance | 🔄 En cours | 19/12/2026 | Auth, tables et API implementées ; migration et clés Supabase à configurer ; déploiement reporté |
+| 5. Flutter | 🔄 En cours | 19/12/2026 | Historique latéral/drawer et tests automatisés ; test Supabase réel restant |
 | 6. Telegram | ⬜ À faire | — | Polling puis webhook |
 | 7. Recette | ⬜ À faire | — | Éval + coûts + README |
 
-> **Prochaine action** : tester le frontend Flutter contre le backend lancé, puis valider la mémoire LangGraph sur plusieurs tours avant de retirer l'historique client. La validation réelle Groq/Qdrant de la phase 3 reste également à faire.
+> **Prochaine action** : appliquer la migration Supabase, configurer les clés côté backend sans les partager, puis tester l'historique Flutter et la mémoire sur plusieurs tours. La validation Groq/Qdrant de la phase 3 reste à faire.

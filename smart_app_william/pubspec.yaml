@@ -40,9 +40,6 @@ dependencies:
   flutter_tts: 4.2.5
   supabase_flutter: ^2.18.3
   flutter_dotenv: ^6.0.2
-  shared_preferences: ^2.5.6
-  uuid: ^4.7.0
-
 dev_dependencies:
   flutter_test:
     sdk: flutter

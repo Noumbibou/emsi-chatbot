@@ -1,8 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
-import '../services/chat_session_store.dart';
-
 class LoginPage extends StatefulWidget {
   const LoginPage({super.key});
 
@@ -246,14 +244,6 @@ class _LoginPageState extends State<LoginPage> {
                                 email: _emailController.text.trim(),
                                 password: _passwordController.text,
                               );
-                          final userId = response.user?.id;
-                          if (userId == null) {
-                            throw const ChatSessionException(
-                              'Supabase n’a pas renvoyé votre identifiant utilisateur.',
-                            );
-                          }
-                          await const ChatSessionStore()
-                              .getOrCreateForUser(userId);
                           if (!context.mounted) return;
                           final email =
                               response.user?.email ??
@@ -263,14 +253,6 @@ class _LoginPageState extends State<LoginPage> {
                             '/home',
                             (route) => false,
                             arguments: email,
-                          );
-                        } on ChatSessionException catch (error) {
-                          if (!context.mounted) return;
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(
-                              content: Text(error.message),
-                              backgroundColor: const Color(0xFF8A2821),
-                            ),
                           );
                         } on AuthException catch (error) {
                           if (!context.mounted) return;

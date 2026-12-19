@@ -6,37 +6,82 @@ import 'package:image_picker/image_picker.dart';
 import '../config/api_config.dart';
 import '../models/chat_models.dart';
 import '../services/chat_api.dart';
-import '../services/chat_session_store.dart';
 
 class ChatPage extends StatefulWidget {
-  const ChatPage({super.key});
+  const ChatPage({super.key, this.api});
+
+  final ChatApi? api;
 
   @override
   State<ChatPage> createState() => _ChatPageState();
 }
 
 class _ChatPageState extends State<ChatPage> {
-  final _api = ChatApi();
+  static final _greeting = ChatMessage(
+    text:
+        'Bonjour ! Je suis l’assistant de l’EMSI. '
+        'Posez-moi vos questions sur l’école.',
+    isUser: false,
+  );
+
+  late final _api = widget.api ?? ChatApi();
   final _picker = ImagePicker();
   final _controller = TextEditingController();
   final _scroll = ScrollController();
-  final List<ChatMessage> _messages = [
-    ChatMessage(
-      text:
-          'Bonjour ! Je suis l’assistant de l’EMSI. '
-          'Posez-moi vos questions sur l’école.',
-      isUser: false,
-    ),
-  ];
+  final _scaffoldKey = GlobalKey<ScaffoldState>();
+  List<ChatMessage> _messages = [_greeting];
+  List<Conversation> _conversations = [];
+  Conversation? _activeConversation;
   bool _loading = false;
+  bool _loadingConversations = true;
+  bool _switchingConversation = false;
+  String? _conversationError;
   Uint8List? _selectedImageBytes;
-  Future<String>? _sessionIdFuture;
 
   @override
   void dispose() {
     _controller.dispose();
     _scroll.dispose();
     super.dispose();
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _initializeConversations();
+  }
+
+  Future<void> _initializeConversations() async {
+    try {
+      var conversations = await _api.listConversations();
+      if (conversations.isEmpty) {
+        final firstConversation = await _api.createConversation();
+        conversations = [firstConversation];
+      }
+      if (!mounted) return;
+      setState(() {
+        _conversations = conversations;
+        _loadingConversations = false;
+        _conversationError = null;
+      });
+      await _openConversation(conversations.first, closeDrawer: false);
+    } on ChatApiException catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _loadingConversations = false;
+        _conversationError = error.message;
+      });
+      _showNewConversationError(error.message);
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _loadingConversations = false;
+        _conversationError = 'Impossible de charger vos discussions.';
+      });
+      _showNewConversationError(
+        'Impossible de charger vos discussions enregistrées.',
+      );
+    }
   }
 
   void _scrollToBottom() {
@@ -65,10 +110,12 @@ class _ChatPageState extends State<ChatPage> {
     final imageToSend = _selectedImageBytes;
 
     // On autorise l'envoi si on a du texte OU une image
-    if ((question.isEmpty && imageToSend == null) || _loading) return;
-
-    final past = _messages.skip(1).toList();
-    final history = past.length > 6 ? past.sublist(past.length - 6) : past;
+    if ((question.isEmpty && imageToSend == null) ||
+        _loading ||
+        _switchingConversation ||
+        _activeConversation == null) {
+      return;
+    }
 
     final displayQuestion = question.isNotEmpty
         ? question
@@ -91,12 +138,10 @@ class _ChatPageState extends State<ChatPage> {
     _scrollToBottom();
 
     try {
-      final sessionId = await _getSessionId();
       await for (final chunk in _api.askStream(
         question,
-        history: history,
         imageBytes: imageToSend,
-        sessionId: sessionId,
+        sessionId: _activeConversation!.id,
       )) {
         if (!mounted) return;
         setState(() {
@@ -113,38 +158,52 @@ class _ChatPageState extends State<ChatPage> {
       if (mounted && reply.text.trim().isEmpty) {
         setState(() => reply.text = 'Je n’ai pas pu générer de réponse.');
       }
-    } on ChatSessionException catch (e) {
-      _sessionIdFuture = null;
-      _showError(reply, e.message);
     } on ChatApiException catch (e) {
       _showError(reply, e.message);
     } catch (_) {
-      _sessionIdFuture = null;
       _showError(reply, 'Une erreur inattendue est survenue.');
     } finally {
       if (mounted) {
         setState(() => _loading = false);
         _scrollToBottom();
+        _refreshConversationList();
       }
     }
   }
 
-  Future<String> _getSessionId() {
-    return _sessionIdFuture ??=
-        const ChatSessionStore().getOrCreateForCurrentUser();
+  Future<void> _refreshConversationList() async {
+    try {
+      final conversations = await _api.listConversations();
+      if (!mounted) return;
+      setState(() => _conversations = conversations);
+    } on ChatApiException catch (error) {
+      _showNewConversationError(error.message);
+    } catch (_) {
+      _showNewConversationError('Impossible d’actualiser vos discussions.');
+    }
+  }
+
+  Future<void> _retryLoadingConversations() async {
+    setState(() {
+      _loadingConversations = true;
+      _conversationError = null;
+    });
+    await _initializeConversations();
   }
 
   Future<void> _newConversation() async {
     try {
-      final sessionId = await const ChatSessionStore()
-          .createNewForCurrentUser();
+      final conversation = await _api.createConversation();
       if (!mounted) return;
       setState(() {
-        _sessionIdFuture = Future.value(sessionId);
-        _messages.removeRange(1, _messages.length);
+        _conversations = [conversation, ..._conversations];
+        _activeConversation = conversation;
+        _messages = [_greeting];
         _selectedImageBytes = null;
+        _controller.clear();
       });
-    } on ChatSessionException catch (error) {
+      _scaffoldKey.currentState?.closeDrawer();
+    } on ChatApiException catch (error) {
       _showNewConversationError(error.message);
     } catch (_) {
       _showNewConversationError(
@@ -153,11 +212,77 @@ class _ChatPageState extends State<ChatPage> {
     }
   }
 
+  Future<void> _openConversation(
+    Conversation conversation, {
+    bool closeDrawer = true,
+  }) async {
+    if (_loading || _switchingConversation) return;
+    setState(() => _switchingConversation = true);
+    try {
+      final messages = await _api.loadMessages(conversation.id);
+      if (!mounted) return;
+      setState(() {
+        _activeConversation = conversation;
+        _messages = messages.isEmpty ? [_greeting] : messages;
+        _selectedImageBytes = null;
+        _controller.clear();
+        _switchingConversation = false;
+      });
+      if (closeDrawer) _scaffoldKey.currentState?.closeDrawer();
+      _scrollToBottom();
+    } on ChatApiException catch (error) {
+      if (!mounted) return;
+      setState(() => _switchingConversation = false);
+      _showNewConversationError(error.message);
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _switchingConversation = false);
+      _showNewConversationError('Impossible d’ouvrir cette discussion.');
+    }
+  }
+
+  Future<void> _deleteConversation(Conversation conversation) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Supprimer cette discussion ?'),
+        content: const Text('Cette action supprimera aussi ses messages.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Annuler'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Supprimer'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    try {
+      await _api.deleteConversation(conversation.id);
+      if (!mounted) return;
+      final remaining = _conversations
+          .where((item) => item.id != conversation.id)
+          .toList();
+      setState(() => _conversations = remaining);
+      if (_activeConversation?.id == conversation.id) {
+        if (remaining.isEmpty) {
+          await _newConversation();
+        } else {
+          await _openConversation(remaining.first);
+        }
+      }
+    } on ChatApiException catch (error) {
+      _showNewConversationError(error.message);
+    }
+  }
+
   void _showNewConversationError(String message) {
     if (!mounted) return;
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(SnackBar(content: Text(message)));
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
   }
 
   void _showError(ChatMessage reply, String message) {
@@ -174,7 +299,10 @@ class _ChatPageState extends State<ChatPage> {
 
   @override
   Widget build(BuildContext context) {
+    final isWide = MediaQuery.sizeOf(context).width >= 900;
     return Scaffold(
+      key: _scaffoldKey,
+      drawer: isWide ? null : Drawer(child: SafeArea(child: _buildSidebar())),
       appBar: AppBar(
         backgroundColor: const Color(0xFF006B5F),
         title: const Row(
@@ -203,137 +331,311 @@ class _ChatPageState extends State<ChatPage> {
             ),
           ],
         ),
-        actions: [
-          IconButton(
-            tooltip: 'Nouvelle conversation',
-            icon: const Icon(Icons.refresh),
-            onPressed: _loading ? null : _newConversation,
+      ),
+      body: isWide
+          ? Row(
+              children: [
+                SizedBox(width: 290, child: _buildSidebar()),
+                const VerticalDivider(width: 1, thickness: 1),
+                Expanded(child: _buildChatBody()),
+              ],
+            )
+          : _buildChatBody(),
+    );
+  }
+
+  Widget _buildSidebar() {
+    return Container(
+      color: const Color(0xFFF9FBFC),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 20, 16, 14),
+            child: FilledButton.icon(
+              onPressed:
+                  _loading || _switchingConversation || _loadingConversations
+                  ? null
+                  : _newConversation,
+              icon: const Icon(Icons.add),
+              label: const Text('Nouvelle discussion'),
+              style: FilledButton.styleFrom(
+                alignment: Alignment.centerLeft,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 14,
+                ),
+              ),
+            ),
+          ),
+          const Padding(
+            padding: EdgeInsets.fromLTRB(18, 8, 18, 8),
+            child: Text(
+              'RÉCENTES',
+              style: TextStyle(
+                color: Color(0xFF71818D),
+                fontSize: 11,
+                fontWeight: FontWeight.w800,
+                letterSpacing: 1.1,
+              ),
+            ),
+          ),
+          Expanded(
+            child: _loadingConversations
+                ? const Center(child: CircularProgressIndicator())
+                : ListView.builder(
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    itemCount: _conversations.length,
+                    itemBuilder: (context, index) {
+                      final conversation = _conversations[index];
+                      final selected =
+                          _activeConversation?.id == conversation.id;
+                      return Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 2),
+                        child: Material(
+                          color: Colors.transparent,
+                          child: ListTile(
+                            dense: true,
+                            selected: selected,
+                            selectedTileColor: const Color(0xFFE4F3F0),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            leading: const Icon(
+                              Icons.chat_bubble_outline_rounded,
+                              size: 19,
+                            ),
+                            title: Text(
+                              conversation.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 13,
+                                fontWeight: selected
+                                    ? FontWeight.w700
+                                    : FontWeight.w500,
+                              ),
+                            ),
+                            subtitle: Text(
+                              _conversationDate(conversation.updatedAt),
+                              style: const TextStyle(fontSize: 11),
+                            ),
+                            trailing: PopupMenuButton<String>(
+                              tooltip: 'Options de la discussion',
+                              onSelected: (action) {
+                                if (action == 'delete') {
+                                  _deleteConversation(conversation);
+                                }
+                              },
+                              itemBuilder: (context) => const [
+                                PopupMenuItem(
+                                  value: 'delete',
+                                  child: Text('Supprimer'),
+                                ),
+                              ],
+                            ),
+                            onTap: selected
+                                ? () => _scaffoldKey.currentState?.closeDrawer()
+                                : () => _openConversation(conversation),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+          ),
+          const Divider(height: 1),
+          const Padding(
+            padding: EdgeInsets.all(14),
+            child: Text(
+              'Vos discussions sont synchronisées avec votre compte.',
+              style: TextStyle(color: Color(0xFF71818D), fontSize: 11),
+            ),
           ),
         ],
       ),
-      body: Column(
-        children: [
-          Expanded(
-            child: Container(
-              decoration: const BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: [Color(0xFFF3F8FA), Color(0xFFEAF3F6)],
+    );
+  }
+
+  String _conversationDate(DateTime date) {
+    final local = date.toLocal();
+    final now = DateTime.now();
+    if (local.year == now.year &&
+        local.month == now.month &&
+        local.day == now.day) {
+      return 'Aujourd’hui';
+    }
+    final yesterday = now.subtract(const Duration(days: 1));
+    if (local.year == yesterday.year &&
+        local.month == yesterday.month &&
+        local.day == yesterday.day) {
+      return 'Hier';
+    }
+    return '${local.day.toString().padLeft(2, '0')}/'
+        '${local.month.toString().padLeft(2, '0')}/${local.year}';
+  }
+
+  Widget _buildChatBody() {
+    return Column(
+      children: [
+        Expanded(
+          child: Container(
+            decoration: const BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [Color(0xFFF3F8FA), Color(0xFFEAF3F6)],
+              ),
+            ),
+            child: _activeConversation == null
+                ? Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          _loadingConversations
+                              ? 'Chargement de vos discussions…'
+                              : _conversationError ??
+                                    'Aucune discussion sélectionnée.',
+                          textAlign: TextAlign.center,
+                        ),
+                        if (!_loadingConversations) ...[
+                          const SizedBox(height: 12),
+                          FilledButton(
+                            onPressed: _retryLoadingConversations,
+                            child: const Text('Réessayer'),
+                          ),
+                        ],
+                      ],
+                    ),
+                  )
+                : ListView.builder(
+                    controller: _scroll,
+                    padding: const EdgeInsets.fromLTRB(14, 18, 14, 18),
+                    itemCount: _messages.length,
+                    itemBuilder: (context, i) {
+                      final m = _messages[i];
+                      final waitingFirstToken =
+                          _loading &&
+                          i == _messages.length - 1 &&
+                          !m.isUser &&
+                          m.text.isEmpty &&
+                          m.images.isEmpty;
+                      if (waitingFirstToken) {
+                        if (m.step != null) {
+                          return _AgentStepBubble(step: m.step!);
+                        }
+                        return const _TypingBubble();
+                      }
+                      return _MessageBubble(message: m);
+                    },
+                  ),
+          ),
+        ),
+        if (_selectedImageBytes != null)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+            alignment: Alignment.centerLeft,
+            child: Stack(
+              children: [
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(14),
+                  child: Image.memory(
+                    _selectedImageBytes!,
+                    height: 80,
+                    width: 80,
+                    fit: BoxFit.cover,
+                  ),
                 ),
-              ),
-              child: ListView.builder(
-                controller: _scroll,
-                padding: const EdgeInsets.fromLTRB(14, 18, 14, 18),
-                itemCount: _messages.length,
-                itemBuilder: (context, i) {
-                  final m = _messages[i];
-                  final waitingFirstToken =
-                      _loading &&
-                      i == _messages.length - 1 &&
-                      !m.isUser &&
-                      m.text.isEmpty &&
-                      m.images.isEmpty;
-                  if (waitingFirstToken) {
-                    if (m.step != null) {
-                      return _AgentStepBubble(step: m.step!);
-                    }
-                    return const _TypingBubble();
-                  }
-                  return _MessageBubble(message: m);
-                },
-              ),
+                Positioned(
+                  top: 0,
+                  right: 0,
+                  child: GestureDetector(
+                    onTap: () => setState(() => _selectedImageBytes = null),
+                    child: const CircleAvatar(
+                      radius: 11,
+                      backgroundColor: Colors.black54,
+                      child: Icon(Icons.close, size: 14, color: Colors.white),
+                    ),
+                  ),
+                ),
+              ],
             ),
           ),
-          if (_selectedImageBytes != null)
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-              alignment: Alignment.centerLeft,
-              child: Stack(
-                children: [
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(14),
-                    child: Image.memory(
-                      _selectedImageBytes!,
-                      height: 80,
-                      width: 80,
-                      fit: BoxFit.cover,
+        SafeArea(
+          child: Container(
+            color: Colors.white,
+            padding: const EdgeInsets.fromLTRB(10, 10, 10, 10),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                IconButton(
+                  tooltip: 'Choisir une image',
+                  onPressed:
+                      _loading ||
+                          _switchingConversation ||
+                          _loadingConversations ||
+                          _activeConversation == null
+                      ? null
+                      : _pickImage,
+                  color: const Color(0xFF71818D),
+                  icon: const Icon(Icons.attach_file_rounded),
+                ),
+                Expanded(
+                  child: Container(
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFF8FAFB),
+                      border: Border.all(color: const Color(0xFFE5EBEF)),
+                      borderRadius: BorderRadius.circular(24),
                     ),
-                  ),
-                  Positioned(
-                    top: 0,
-                    right: 0,
-                    child: GestureDetector(
-                      onTap: () => setState(() => _selectedImageBytes = null),
-                      child: const CircleAvatar(
-                        radius: 11,
-                        backgroundColor: Colors.black54,
-                        child: Icon(Icons.close, size: 14, color: Colors.white),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          SafeArea(
-            child: Container(
-              color: Colors.white,
-              padding: const EdgeInsets.fromLTRB(10, 10, 10, 10),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  IconButton(
-                    tooltip: 'Choisir une image',
-                    onPressed: _loading ? null : _pickImage,
-                    color: const Color(0xFF71818D),
-                    icon: const Icon(Icons.attach_file_rounded),
-                  ),
-                  Expanded(
-                    child: Container(
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFF8FAFB),
-                        border: Border.all(color: const Color(0xFFE5EBEF)),
-                        borderRadius: BorderRadius.circular(24),
-                      ),
-                      child: TextField(
-                        controller: _controller,
-                        minLines: 1,
-                        maxLines: 4,
-                        textInputAction: TextInputAction.send,
-                        onSubmitted: (_) => _send(),
-                        decoration: const InputDecoration(
-                          hintText: 'Posez votre question…',
-                          filled: false,
-                          border: InputBorder.none,
-                          enabledBorder: InputBorder.none,
-                          focusedBorder: InputBorder.none,
-                          contentPadding: EdgeInsets.symmetric(
-                            horizontal: 16,
-                            vertical: 12,
-                          ),
+                    child: TextField(
+                      controller: _controller,
+                      enabled:
+                          !_loading &&
+                          !_switchingConversation &&
+                          !_loadingConversations &&
+                          _activeConversation != null,
+                      minLines: 1,
+                      maxLines: 4,
+                      textInputAction: TextInputAction.send,
+                      onSubmitted: (_) => _send(),
+                      decoration: const InputDecoration(
+                        hintText: 'Posez votre question…',
+                        filled: false,
+                        border: InputBorder.none,
+                        enabledBorder: InputBorder.none,
+                        focusedBorder: InputBorder.none,
+                        contentPadding: EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 12,
                         ),
                       ),
                     ),
                   ),
-                  const SizedBox(width: 8),
-                  SizedBox(
-                    height: 46,
-                    width: 46,
-                    child: IconButton.filled(
-                      onPressed: _loading ? null : _send,
-                      style: IconButton.styleFrom(
-                        backgroundColor: const Color(0xFF008C79),
-                        foregroundColor: Colors.white,
-                      ),
-                      icon: const Icon(Icons.send_rounded, size: 20),
+                ),
+                const SizedBox(width: 8),
+                SizedBox(
+                  height: 46,
+                  width: 46,
+                  child: IconButton.filled(
+                    onPressed:
+                        _loading ||
+                            _switchingConversation ||
+                            _loadingConversations ||
+                            _activeConversation == null
+                        ? null
+                        : _send,
+                    style: IconButton.styleFrom(
+                      backgroundColor: const Color(0xFF008C79),
+                      foregroundColor: Colors.white,
                     ),
+                    icon: const Icon(Icons.send_rounded, size: 20),
                   ),
-                ],
-              ),
+                ),
+              ],
             ),
           ),
-        ],
-      ),
+        ),
+      ],
     );
   }
 }
@@ -405,6 +707,19 @@ class _MessageBubble extends StatelessWidget {
                         height: 160,
                         fit: BoxFit.cover,
                       ),
+                    ),
+                    const SizedBox(height: 8),
+                  ] else if (message.hadImage) ...[
+                    const Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.image_outlined, size: 16),
+                        SizedBox(width: 6),
+                        Text(
+                          'Image jointe (fichier non archivé)',
+                          style: TextStyle(fontSize: 12),
+                        ),
+                      ],
                     ),
                     const SizedBox(height: 8),
                   ],
@@ -546,8 +861,8 @@ class _AgentStepBubble extends StatelessWidget {
   String get _label {
     final action = switch (step.tool) {
       'search_brochure' => 'Recherche dans la brochure',
-      'search_images_by_text' || 'search_images_by_caption' =>
-        'Recherche d’images',
+      'search_images_by_text' ||
+      'search_images_by_caption' => 'Recherche d’images',
       'match_uploaded_image' => 'Analyse de l’image envoyée',
       _ => 'Recherche en cours',
     };
